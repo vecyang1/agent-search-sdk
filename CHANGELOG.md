@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.2.0] - 2026-11-14
+
+### Added
+- **DeepSeek Official Search, Fetch & Reverse Image Search**:
+  - `DeepSeekSearchProvider` (`search_sdk/providers/deepseek.py`) registered in `PROVIDER_REGISTRY` and presets (`deepseek`, `ai_quality`) calling `POST https://api.deepseek.com/v1/tools/search`.
+  - `search_sdk/deepseek_tools.py`: `fetch_url()` (`POST /v1/tools/fetch` -> Markdown) and `reverse_image_search()` (`POST /anthropic/v1/messages` with `deepseek-flash` + `deepseek_web_search`).
+  - Exposed via `SearchClient.fetch()`, `SearchClient.reverse_image_search()`, CLI subcommands `agent-search fetch` and `agent-search image`, and MCP tools `agent_fetch` and `agent_image_search`.
+- **1Password Runner & Lazy Per-Kind Cache**:
+  - Updated default `credentials.onepassword.runner` to `<skills>/1password/scripts/op_unattended.py` with `item_timeout_s: 25` and lazy per-kind cache merging (`_op_credentials(kinds=...)`), avoiding unnecessary 1Password lookups for unrelated providers.
+
+## [2026-11-13] - 2026-11-13
+
+### Maintenance
+- Auto-sanitize privacy files and local paths (`b157903`)
+
 ## 1.1.2 — 2026-09-12
 
 ### Fixed

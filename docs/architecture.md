@@ -36,10 +36,11 @@ flowchart LR
 | Credentials | value discovery with source labels; 1Password memo/cache | env, `.env` files, token files, `op_unattended.py` | `~/.cache/agent-search-sdk/credentials_cache.json` (0600, only when non-empty) | `resolve_brave()/brave_api_key()`, `resolve_serpapi_keys()`, `resolve_searxng_cf_access()`, `credential_provenance()` | `search_sdk/config.py` |
 | Transport | retries on 429/503 honouring `Retry-After`, typed errors, UA | settings `http.*` | — | `request()`, `RetryPolicy`, `HTTPStatusError`, `TransportError` | `search_sdk/http.py` |
 | Providers | one class per engine, normalised `SearchResult` | settings `providers.<name>`, credentials | — | `BaseSearchProvider.search/is_configured/health_check`; `PROVIDER_REGISTRY` | `search_sdk/providers/*.py` |
-| Client | cascade + fusion, presets, skip/raise semantics | settings presets | — | `SearchClient.search/quick_search/register_provider/doctor`, `provider_names()` | `search_sdk/client.py` |
+| DeepSeek Tools | official URL fetch & reverse image search | `DEEPSEEK_API_KEY` / 1Password | — | `fetch_url()`, `reverse_image_search()` | `search_sdk/deepseek_tools.py` |
+| Client | cascade + fusion, presets, skip/raise semantics | settings presets | — | `SearchClient.search/quick_search/fetch/reverse_image_search/register_provider/doctor`, `provider_names()` | `search_sdk/client.py` |
 | Doctor | health report, cascade, credential provenance | client, config | — | `run_doctor(live)` | `search_sdk/doctor.py` |
-| CLI | `query` (default), `doctor`, `config show/init/path`, `--version` | argv, settings | config file on `init` | exit 0/1/2 | `search_sdk/cli.py`, `bin/agent-search` |
-| MCP | stdio server; mcp 1.x `FastMCP` / 2.x `MCPServer` | same as client | — | tools `agent_search`, `agent_search_doctor`, `agent_search_config` | `search_sdk/mcp_server.py`, `bin/agent-search-mcp` |
+| CLI | `query` (default), `fetch`, `image`, `doctor`, `config show/init/path`, `--version` | argv, settings | config file on `init` | exit 0/1/2 | `search_sdk/cli.py`, `bin/agent-search` |
+| MCP | stdio server; mcp 1.x `FastMCP` / 2.x `MCPServer` | same as client | — | tools `agent_search`, `agent_search_doctor`, `agent_search_config`, `agent_fetch`, `agent_image_search` | `search_sdk/mcp_server.py`, `bin/agent-search-mcp` |
 
 ## Data And Storage
 

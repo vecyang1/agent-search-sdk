@@ -8,7 +8,8 @@ import time
 import urllib.parse
 from typing import Dict, List, Optional
 
-from .models import SearchResult, SearchResponse, ProviderHealth
+from .models import SearchResult, SearchResponse, ProviderHealth, FetchResponse, ImageSearchResponse
+from .deepseek_tools import fetch_url as _deepseek_fetch_url, reverse_image_search as _deepseek_reverse_image_search
 from .providers import PROVIDER_REGISTRY
 from .providers.base import BaseSearchProvider
 from .settings import DEFAULTS, Settings, get_settings
@@ -221,3 +222,17 @@ class SearchClient:
     def doctor(self) -> Dict[str, ProviderHealth]:
         """Live health probe across every provider in the cascade."""
         return {name: self.providers[name].health_check() for name in self.cascade_names if name in self.providers}
+
+    def fetch(self, url: str, timeout: Optional[float] = None) -> FetchResponse:
+        """Fetch a public URL as clean Markdown via DeepSeek /v1/tools/fetch."""
+        return _deepseek_fetch_url(url, timeout=timeout)
+
+    def reverse_image_search(
+        self,
+        image_path: str,
+        prompt: str = "请以图搜图，识别图片内容并找出原始出处和相关网页链接。",
+        timeout: Optional[float] = None,
+        thinking: bool = False,
+    ) -> ImageSearchResponse:
+        """Reverse-search a local image via DeepSeek Flash + deepseek_web_search."""
+        return _deepseek_reverse_image_search(image_path, prompt=prompt, timeout=timeout, thinking=thinking)

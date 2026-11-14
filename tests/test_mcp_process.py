@@ -75,7 +75,7 @@ class TestMcpProcess(unittest.TestCase):
         self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-search")
 
         tools = {t["name"] for t in by_id[2]["result"]["tools"]}
-        self.assertEqual(tools, {"agent_search", "agent_search_doctor", "agent_search_config"})
+        self.assertEqual(tools, {"agent_search", "agent_search_doctor", "agent_search_config", "agent_fetch", "agent_image_search"})
 
         call = by_id[3]["result"]
         self.assertFalse(call.get("isError"), call)

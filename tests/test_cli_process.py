@@ -114,6 +114,20 @@ class TestCliProcess(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertIn("no agent-search-sdk keys", p.stderr + p.stdout)
 
+    def test_fetch_invalid_url_exits_1_json(self):
+        p = run_cli("fetch", "not-a-url", "--json")
+        self.assertEqual(p.returncode, 1)
+        payload = json.loads(p.stdout)
+        self.assertFalse(payload["success"])
+        self.assertIn("Invalid HTTP(S) URL", payload["error"])
+
+    def test_image_missing_file_exits_1_json(self):
+        p = run_cli("image", "/tmp/nonexistent-image-999999.png", "--json")
+        self.assertEqual(p.returncode, 1)
+        payload = json.loads(p.stdout)
+        self.assertFalse(payload["success"])
+        self.assertIn("not found", payload["error"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

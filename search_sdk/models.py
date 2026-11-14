@@ -49,3 +49,30 @@ class ProviderHealth(BaseModel):
     latency_ms: Optional[float] = None
     quota_note: Optional[str] = None
     error: Optional[str] = None
+
+
+class FetchResponse(BaseModel):
+    """Normalized webpage fetch response (Markdown content)."""
+    url: str
+    title: Optional[str] = None
+    content: str = ""
+    provider: str = "deepseek"
+    execution_time_ms: float = 0.0
+    success: bool = True
+    error: Optional[str] = None
+
+
+class ImageSearchResponse(BaseModel):
+    """Normalized reverse-image search response via DeepSeek web search tool."""
+    image_path: str
+    prompt: str
+    answer: str = ""
+    citations: List[Dict[str, Any]] = Field(default_factory=list)
+    image_urls: List[str] = Field(default_factory=list)
+    tool_calls: List[Dict[str, Any]] = Field(default_factory=list)
+    tool_results: List[Dict[str, Any]] = Field(default_factory=list)
+    provider: str = "deepseek"
+    model: str = "deepseek-flash"
+    execution_time_ms: float = 0.0
+    success: bool = True
+    error: Optional[str] = None

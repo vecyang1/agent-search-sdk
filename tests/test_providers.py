@@ -8,6 +8,7 @@ from search_sdk.providers.tavily import TavilySearchProvider
 from search_sdk.providers.serpapi import SerpApiSearchProvider
 from search_sdk.providers.google import GoogleSearchProvider
 from search_sdk.providers.duckduckgo import DuckDuckGoSearchProvider
+from search_sdk.providers.deepseek import DeepSeekSearchProvider
 
 
 class TestProviders(unittest.TestCase):
@@ -89,6 +90,22 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].title, "DDG Result 1")
         self.assertEqual(results[0].url, "https://ddg1.com")
+
+    @patch("urllib.request.urlopen")
+    def test_deepseek_parsing(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = (
+            b'{"results": [{"title": "DeepSeek Docs", "url": "https://api-docs.deepseek.com/", '
+            b'"summary": "Official docs", "rerank_score": 2.3, "date": "2026-11-13T00:00:00+00:00"}]}'
+        )
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+        p = DeepSeekSearchProvider(api_key="sk-fake-ds-key")
+        results = p.search("DeepSeek", limit=5)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].title, "DeepSeek Docs")
+        self.assertEqual(results[0].score, 2.3)
+        self.assertEqual(results[0].source, "deepseek")
 
 
 if __name__ == "__main__":

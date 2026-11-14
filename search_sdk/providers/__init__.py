@@ -10,6 +10,7 @@ from .google import GoogleSearchProvider
 from .duckduckgo import DuckDuckGoSearchProvider
 from .searxng import SearxngSearchProvider
 from .residential_proxy import ResidentialProxySearchProvider
+from .deepseek import DeepSeekSearchProvider
 
 # Order here is display order. ``google`` is intentionally absent: Google Custom
 # Search JSON API is closed to new projects (HTTP 403) and sunsets 2027-01-01.
@@ -17,6 +18,7 @@ PROVIDER_REGISTRY: Dict[str, Type[BaseSearchProvider]] = {
     "brave": BraveSearchProvider,
     "tavily": TavilySearchProvider,
     "serpapi": SerpApiSearchProvider,
+    "deepseek": DeepSeekSearchProvider,
     "searxng": SearxngSearchProvider,
     "residential_proxy": ResidentialProxySearchProvider,
     "duckduckgo": DuckDuckGoSearchProvider,
@@ -27,6 +29,7 @@ __all__ = [
     "BraveSearchProvider",
     "TavilySearchProvider",
     "SerpApiSearchProvider",
+    "DeepSeekSearchProvider",
     "GoogleSearchProvider",
     "DuckDuckGoSearchProvider",
     "SearxngSearchProvider",

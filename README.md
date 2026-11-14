@@ -53,6 +53,9 @@ agent-search "Cat Ba Island Vietnam" --limit 5           # balanced cascade
 agent-search "DeepMind AI" --preset cost_saver           # SearXNG first, zero commercial quota
 agent-search "Lan Ha Bay" --fusion --limit 5             # parallel RRF consensus
 agent-search "Cat Ba hotels" --domain tripadvisor.com    # site: filter
+agent-search "DeepSeek OCR API" --provider deepseek      # DeepSeek /v1/tools/search
+agent-search fetch "https://api-docs.deepseek.com/guides/ocr/"  # DeepSeek /v1/tools/fetch -> Markdown
+agent-search image /path/to/image.png --json             # DeepSeek reverse image search
 agent-search "q" --provider searxng --on-error raise     # one provider, surface its error
 agent-search "q" --cascade searxng,brave,tavily --json   # custom order, machine-readable
 agent-search doctor --live                               # probe every provider + credential provenance

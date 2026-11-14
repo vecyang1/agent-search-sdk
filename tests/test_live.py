@@ -60,6 +60,9 @@ class TestLiveSearch(unittest.TestCase):
     def test_live_tavily(self):
         self._assert_organic(self._direct("tavily"), "tavily")
 
+    def test_live_deepseek(self):
+        self._assert_organic(self._direct("deepseek"), "deepseek")
+
     def test_live_serpapi(self):
         self._assert_organic(self._direct("serpapi"), "serpapi")
 

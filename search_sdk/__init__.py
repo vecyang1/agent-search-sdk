@@ -1,10 +1,11 @@
 """Agent Search SDK - Ultra-resilient, fail-open search for autonomous AI agents."""
 
-from .models import SearchResult, SearchResponse, ProviderHealth
+from .models import SearchResult, SearchResponse, ProviderHealth, FetchResponse, ImageSearchResponse
 from .client import SearchClient, canonicalize_url, provider_names
+from .deepseek_tools import fetch_url, reverse_image_search
 from .settings import Settings, get_settings, load_settings, reset_settings
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 _DEFAULT_CLIENT = None
 
@@ -63,9 +64,13 @@ __all__ = [
     "SearchResult",
     "SearchResponse",
     "ProviderHealth",
+    "FetchResponse",
+    "ImageSearchResponse",
     "canonicalize_url",
     "search",
     "quick_search",
+    "fetch_url",
+    "reverse_image_search",
     "get_client",
     "provider_names",
     "Settings",

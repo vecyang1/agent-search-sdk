@@ -11,10 +11,11 @@ from typing import List, Optional
 from . import __version__
 from .client import SearchClient, provider_names
 from .config import credential_provenance
+from .deepseek_tools import fetch_url, reverse_image_search
 from .doctor import run_doctor
 from .settings import config_path_from_env, get_settings, reset_settings, write_example_config
 
-_SUBCOMMANDS = ("query", "doctor", "config")
+_SUBCOMMANDS = ("query", "fetch", "image", "doctor", "config")
 _SNIPPET_CHARS = 140
 _RULE = "=" * 80
 
@@ -41,6 +42,18 @@ def _build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("doctor", help="Provider health, credential provenance, and effective config")
     d.add_argument("--live", action="store_true", help="Send one real probe query to every provider")
     d.add_argument("--json", action="store_true", help="Output JSON diagnostics")
+
+    f = sub.add_parser("fetch", help="Fetch a public URL as clean Markdown via DeepSeek /v1/tools/fetch")
+    f.add_argument("url", help="Public HTTP(S) URL to fetch")
+    f.add_argument("--timeout", type=float, default=None, help="Request timeout in seconds")
+    f.add_argument("--json", action="store_true", help="Output JSON response")
+
+    img = sub.add_parser("image", help="Reverse-search a local image via DeepSeek web search tool")
+    img.add_argument("image_path", help="Local PNG, JPEG, WebP, or GIF path")
+    img.add_argument("--prompt", default="请以图搜图，识别图片内容并找出原始出处和相关网页链接。", help="Prompt for image search")
+    img.add_argument("--thinking", action="store_true", help="Enable DeepSeek thinking mode")
+    img.add_argument("--timeout", type=float, default=None, help="Request timeout in seconds")
+    img.add_argument("--json", action="store_true", help="Output JSON response")
 
     c = sub.add_parser("config", help="Show, initialise, or locate the config file")
     csub = c.add_subparsers(dest="config_command")
@@ -173,6 +186,44 @@ def _run_config(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
     return 1
 
 
+def _run_fetch(args: argparse.Namespace) -> int:
+    try:
+        res = fetch_url(args.url, timeout=args.timeout)
+    except (RuntimeError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"success": False, "url": args.url, "error": str(exc)}, ensure_ascii=False, indent=2))
+        else:
+            sys.stderr.write(f"agent-search fetch: {exc}\n")
+        return 1
+    if args.json:
+        print(res.model_dump_json(indent=2))
+        return 0
+    if res.title:
+        print(f"# {res.title}\n")
+    print(res.content)
+    return 0
+
+
+def _run_image(args: argparse.Namespace) -> int:
+    try:
+        res = reverse_image_search(args.image_path, prompt=args.prompt, timeout=args.timeout, thinking=args.thinking)
+    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+        if args.json:
+            print(json.dumps({"success": False, "image_path": args.image_path, "error": str(exc)}, ensure_ascii=False, indent=2))
+        else:
+            sys.stderr.write(f"agent-search image: {exc}\n")
+        return 1
+    if args.json:
+        print(res.model_dump_json(indent=2))
+        return 0 if res.success else 1
+    print(res.answer)
+    if res.image_urls:
+        print("\nURLs:")
+        for u in res.image_urls:
+            print(f"- {u}")
+    return 0 if res.success else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(_normalise_argv(list(sys.argv[1:] if argv is None else argv)))
@@ -181,6 +232,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     if args.command == "query":
         return _run_query(args)
+    if args.command == "fetch":
+        return _run_fetch(args)
+    if args.command == "image":
+        return _run_image(args)
     if args.command == "doctor":
         return _run_doctor(args)
     if args.command == "config":

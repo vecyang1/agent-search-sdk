@@ -108,7 +108,7 @@ def reset_credential_cache() -> None:
 
 def _has_any_value(payload: Dict[str, Any]) -> bool:
     for key, value in payload.items():
-        if key == "sources":
+        if key in ("sources", "_resolved_kinds"):
             continue
         if isinstance(value, list) and value:
             return True
@@ -142,17 +142,36 @@ def _op_get_item(runner: Path, vault: str, title: str, timeout_s: float) -> Opti
     return payload if isinstance(payload, dict) else None
 
 
-def _resolve_from_1password(op: Dict[str, Any]) -> Dict[str, Any]:
+_KEY_TO_KIND = {
+    "brave_key": "brave",
+    "tavily_key": "tavily",
+    "deepseek_key": "deepseek",
+    "serpapi_keys": "serpapi",
+    "cf_client_id": "cf_access",
+    "cf_client_secret": "cf_access",
+}
+
+_KIND_TO_KEYS = {
+    "brave": ("brave_key",),
+    "tavily": ("tavily_key",),
+    "deepseek": ("deepseek_key",),
+    "serpapi": ("serpapi_keys",),
+    "cf_access": ("cf_client_id", "cf_client_secret"),
+}
+
+
+def _resolve_from_1password(op: Dict[str, Any], kinds: Optional[Iterable[str]] = None) -> Dict[str, Any]:
     settings = get_settings()
     runner = settings.path("credentials.onepassword.runner")
     if not runner.exists():
         return {}
     vault = str(op.get("vault") or "Agent Automation")
-    timeout_s = float(op.get("item_timeout_s") or 10)
+    timeout_s = float(op.get("item_timeout_s") or 25)
     items: Dict[str, List[str]] = op.get("items") or {}
+    wanted = set(kinds) if kinds is not None else {"brave", "tavily", "deepseek", "serpapi", "cf_access"}
 
     out: Dict[str, Any] = {
-        "brave_key": None, "tavily_key": None, "serpapi_keys": [],
+        "brave_key": None, "tavily_key": None, "deepseek_key": None, "serpapi_keys": [],
         "cf_client_id": None, "cf_client_secret": None, "sources": {},
     }
 
@@ -165,75 +184,106 @@ def _resolve_from_1password(op: Dict[str, Any]) -> Dict[str, Any]:
                     return value, title
         return None, None
 
-    out["brave_key"], src = first("brave", ("credential", "api_key", "password"))
-    if src:
-        out["sources"]["brave_key"] = f"1password:{src}"
-    out["tavily_key"], src = first("tavily", ("credential", "api_key", "password"))
-    if src:
-        out["sources"]["tavily_key"] = f"1password:{src}"
+    if "brave" in wanted:
+        out["brave_key"], src = first("brave", ("credential", "api_key", "password"))
+        if src:
+            out["sources"]["brave_key"] = f"1password:{src}"
+    if "tavily" in wanted:
+        out["tavily_key"], src = first("tavily", ("credential", "api_key", "password"))
+        if src:
+            out["sources"]["tavily_key"] = f"1password:{src}"
+    if "deepseek" in wanted:
+        out["deepseek_key"], src = first("deepseek", ("credential", "api_key", "password"))
+        if src:
+            out["sources"]["deepseek_key"] = f"1password:{src}"
 
-    serp_sources: List[str] = []
-    for title in items.get("serpapi", []) or []:
-        item = _op_get_item(runner, vault, title, timeout_s)
-        value = _field_value(item, ("credential", "api_key", "password")) if item else None
-        if value and value not in out["serpapi_keys"]:
-            out["serpapi_keys"].append(value)
-            serp_sources.append(f"1password:{title}")
-    if serp_sources:
-        out["sources"]["serpapi_keys"] = serp_sources
+    if "serpapi" in wanted:
+        serp_sources: List[str] = []
+        for title in items.get("serpapi", []) or []:
+            item = _op_get_item(runner, vault, title, timeout_s)
+            value = _field_value(item, ("credential", "api_key", "password")) if item else None
+            if value and value not in out["serpapi_keys"]:
+                out["serpapi_keys"].append(value)
+                serp_sources.append(f"1password:{title}")
+        if serp_sources:
+            out["sources"]["serpapi_keys"] = serp_sources
 
-    for title in items.get("cf_access", []) or []:
-        item = _op_get_item(runner, vault, title, timeout_s)
-        if not item:
-            continue
-        cid = _field_value(item, ("client_id", "cf_access_client_id", "cf-access-client-id", "username"))
-        sec = _field_value(item, ("client_secret", "cf_access_client_secret", "cf-access-client-secret", "credential", "password"))
-        if cid and sec:
-            out["cf_client_id"], out["cf_client_secret"] = cid, sec
-            out["sources"]["cf_access"] = f"1password:{title}"
-            break
+    if "cf_access" in wanted:
+        for title in items.get("cf_access", []) or []:
+            item = _op_get_item(runner, vault, title, timeout_s)
+            if not item:
+                continue
+            cid = _field_value(item, ("client_id", "cf_access_client_id", "cf-access-client-id", "username"))
+            sec = _field_value(item, ("client_secret", "cf_access_client_secret", "cf-access-client-secret", "credential", "password"))
+            if cid and sec:
+                out["cf_client_id"], out["cf_client_secret"] = cid, sec
+                out["sources"]["cf_access"] = f"1password:{title}"
+                break
     return out
 
 
-def _op_credentials() -> Dict[str, Any]:
-    """Cached 1Password payload: fresh disk cache → live resolve (cached only when non-empty) → {}."""
+def _op_credentials(kinds: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    """Cached 1Password payload: fresh disk cache → lazy live resolve for missing kinds → {}."""
     global _OP_MEMO
-    if _OP_MEMO is not None:
-        return _OP_MEMO
     settings = get_settings()
     op = settings.get("credentials.onepassword") or {}
     if not op.get("enabled", False):
         _OP_MEMO = {}
         return _OP_MEMO
 
-    cache_file = settings.path("credentials.onepassword.cache_file")
-    ttl = float(op.get("cache_ttl_s") or 0)
-    if cache_file.exists() and ttl > 0:
-        try:
-            if (time.time() - cache_file.stat().st_mtime) < ttl:
-                cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                if isinstance(cached, dict) and _has_any_value(cached):
-                    _OP_MEMO = cached
-                    return _OP_MEMO
-        except (OSError, ValueError):
-            pass
+    requested = tuple(kinds) if kinds is not None else ("brave", "tavily", "deepseek", "serpapi", "cf_access")
 
-    resolved = _resolve_from_1password(op)
-    if _has_any_value(resolved):
+    if _OP_MEMO is None:
+        cache_file = settings.path("credentials.onepassword.cache_file")
+        ttl = float(op.get("cache_ttl_s") or 0)
+        if cache_file.exists() and ttl > 0:
+            try:
+                if (time.time() - cache_file.stat().st_mtime) < ttl:
+                    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                    if isinstance(cached, dict) and _has_any_value(cached):
+                        _OP_MEMO = cached
+            except (OSError, ValueError):
+                pass
+        if _OP_MEMO is None:
+            _OP_MEMO = {}
+
+    resolved_kinds = set(_OP_MEMO.get("_resolved_kinds") or [])
+    missing_kinds = [
+        k for k in requested
+        if k not in resolved_kinds and not any(_OP_MEMO.get(field) for field in _KIND_TO_KEYS.get(k, ()))
+    ]
+    if not missing_kinds:
+        return _OP_MEMO
+
+    fresh = _resolve_from_1password(op, kinds=missing_kinds)
+    merged: Dict[str, Any] = dict(_OP_MEMO)
+    merged_sources = dict(merged.get("sources") or {})
+    merged_sources.update(fresh.get("sources") or {})
+    for k, v in fresh.items():
+        if k == "sources":
+            continue
+        if v:
+            merged[k] = v
+        elif k not in merged:
+            merged[k] = v
+    merged["sources"] = merged_sources
+    merged["_resolved_kinds"] = sorted(resolved_kinds.union(missing_kinds))
+    _OP_MEMO = merged
+
+    if _has_any_value({k: v for k, v in merged.items() if k != "_resolved_kinds"}):
+        cache_file = settings.path("credentials.onepassword.cache_file")
         try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(json.dumps(resolved, indent=2), encoding="utf-8")
+            cache_file.write_text(json.dumps(merged, indent=2), encoding="utf-8")
             os.chmod(cache_file, 0o600)
         except OSError:
             pass
-        _OP_MEMO = resolved
-    else:
-        _OP_MEMO = {}
     return _OP_MEMO
 
 
 def _from_1password(key: str) -> Resolved:
-    payload = _op_credentials()
+    kind = _KEY_TO_KIND.get(key)
+    payload = _op_credentials(kinds=(kind,) if kind else None)
     value = payload.get(key)
     if isinstance(value, str) and value:
         return Resolved(value, (payload.get("sources") or {}).get(key, "1password:cache"))
@@ -264,6 +314,17 @@ def tavily_api_key() -> Optional[str]:
     return resolve_tavily().value
 
 
+def resolve_deepseek() -> Resolved:
+    for resolved in (_from_env("DEEPSEEK_API_KEY"), _from_env_files("DEEPSEEK_API_KEY"), _from_1password("deepseek_key")):
+        if resolved.found:
+            return resolved
+    return _NOT_FOUND
+
+
+def deepseek_api_key() -> Optional[str]:
+    return resolve_deepseek().value
+
+
 def resolve_serpapi_keys() -> Tuple[List[str], List[str]]:
     """All SerpAPI keys in precedence order with a parallel list of source labels."""
     keys: List[str] = []
@@ -284,7 +345,7 @@ def resolve_serpapi_keys() -> Tuple[List[str], List[str]]:
         for key in ("SERPAPI_API_KEYS", "SERPAPI_API_KEY", "SERP_API_KEY"):
             add(_parse_env_file(path, key), f"file:{path}")
     if not keys:
-        payload = _op_credentials()
+        payload = _op_credentials(kinds=("serpapi",))
         op_sources = (payload.get("sources") or {}).get("serpapi_keys") or []
         for idx, value in enumerate(payload.get("serpapi_keys") or []):
             label = op_sources[idx] if idx < len(op_sources) else "1password:cache"
@@ -355,6 +416,7 @@ def credential_provenance() -> Dict[str, Any]:
     return {
         "brave": resolve_brave().source,
         "tavily": resolve_tavily().source,
+        "deepseek": resolve_deepseek().source,
         "serpapi": {"keys": len(serp_keys), "sources": serp_sources},
         "searxng_base_url": settings.provenance.get("providers.searxng.base_url", "default"),
         "searxng_cf_access": cid.source,

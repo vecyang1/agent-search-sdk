@@ -31,7 +31,8 @@ DEFAULTS: Dict[str, Any] = {
     "presets": {
         "balanced": ["brave", "tavily", "serpapi", "searxng", "residential_proxy", "duckduckgo"],
         "cost_saver": ["searxng", "brave", "tavily", "residential_proxy", "duckduckgo"],
-        "ai_quality": ["tavily", "brave", "searxng", "residential_proxy", "duckduckgo"],
+        "ai_quality": ["tavily", "brave", "deepseek", "searxng", "residential_proxy", "duckduckgo"],
+        "deepseek": ["deepseek", "searxng", "duckduckgo"],
         "stealth_shield": ["residential_proxy", "searxng", "duckduckgo"],
     },
     "http": {
@@ -61,6 +62,13 @@ DEFAULTS: Dict[str, Any] = {
             "backend": "auto",
             "blocked_hosts": ["duckduckgo.com"],
         },
+        "deepseek": {
+            "base_url": "https://api.deepseek.com",
+            "timeout_s": 15.0,
+            "fetch_timeout_s": 30.0,
+            "image_timeout_s": 60.0,
+            "model": "deepseek-flash",
+        },
     },
     "credentials": {
         "env_files": [
@@ -73,13 +81,14 @@ DEFAULTS: Dict[str, Any] = {
         "onepassword": {
             "enabled": True,
             "vault": "Agent Automation",
-            "runner": "~/.config/agent-search-sdk/scripts/op_unattended.py",  # nosec: path
+            "runner": "~/.agents/skills/1password/scripts/op_unattended.py",  # nosec: path
             "cache_file": "~/.cache/agent-search-sdk/credentials_cache.json",
             "cache_ttl_s": 86400,
-            "item_timeout_s": 10,
+            "item_timeout_s": 25,
             "items": {
                 "brave": ["Brave API", "Brave API (skill backup)"],
                 "tavily": ["Tavily API", "Tavily API (skill backup)"],
+                "deepseek": ["DeepSeek · Official Platform · Production · API Key"],
                 "serpapi": [
                     "SerpAPI Key",
                     "SerpAPI Key — user1@example.com",

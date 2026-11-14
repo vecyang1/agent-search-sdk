@@ -86,6 +86,21 @@ def agent_search_config() -> Dict[str, Any]:
     }
 
 
+@mcp.tool()
+def agent_fetch(url: str) -> Dict[str, Any]:
+    """Fetch a public HTTP(S) URL as clean Markdown via DeepSeek /v1/tools/fetch."""
+    return _get_client().fetch(url).model_dump()
+
+
+@mcp.tool()
+def agent_image_search(
+    image_path: str,
+    prompt: str = "请以图搜图，识别图片内容并找出原始出处和相关网页链接。",
+) -> Dict[str, Any]:
+    """Reverse-search a local image via DeepSeek Flash + deepseek_web_search."""
+    return _get_client().reverse_image_search(image_path=image_path, prompt=prompt).model_dump()
+
+
 def main() -> None:
     mcp.run()
 
