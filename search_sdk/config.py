@@ -98,12 +98,14 @@ def _from_env_files(*keys: str) -> Resolved:
 # --- 1Password --------------------------------------------------------------
 
 _OP_MEMO: Optional[Dict[str, Any]] = None
+_OP_DIAGNOSTICS: Dict[str, str] = {}
 
 
 def reset_credential_cache() -> None:
     """Forget the in-process 1Password memo (tests, or after rotating keys)."""
     global _OP_MEMO
     _OP_MEMO = None
+    _OP_DIAGNOSTICS.clear()
 
 
 def _has_any_value(payload: Dict[str, Any]) -> bool:
@@ -127,11 +129,23 @@ def _field_value(item: Dict[str, Any], names: Iterable[str]) -> Optional[str]:
     return None
 
 
-def _op_get_item(runner: Path, vault: str, title: str, timeout_s: float) -> Optional[Dict[str, Any]]:
+def _op_get_item(
+    runner: Path,
+    vault: str,
+    title: str,
+    timeout_s: float,
+    errors: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
     cmd = [sys.executable, str(runner), "--", "op", "item", "get", title, "--vault", vault, "--format", "json"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
-    except (OSError, subprocess.SubprocessError):
+    except subprocess.TimeoutExpired:
+        if errors is not None:
+            errors.append(f"1password timeout >{timeout_s:g}s; raise credentials.onepassword.item_timeout_s >= 25")
+        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        if errors is not None:
+            errors.append(f"1password error: {exc}")
         return None
     if res.returncode != 0:
         return None
@@ -163,12 +177,15 @@ _KIND_TO_KEYS = {
 def _resolve_from_1password(op: Dict[str, Any], kinds: Optional[Iterable[str]] = None) -> Dict[str, Any]:
     settings = get_settings()
     runner = settings.path("credentials.onepassword.runner")
+    wanted = set(kinds) if kinds is not None else {"brave", "tavily", "deepseek", "serpapi", "cf_access"}
     if not runner.exists():
+        msg = f"1password runner missing: {runner}; set credentials.onepassword.runner"
+        for k in wanted:
+            _OP_DIAGNOSTICS[k] = msg
         return {}
     vault = str(op.get("vault") or "Agent Automation")
     timeout_s = float(op.get("item_timeout_s") or 25)
     items: Dict[str, List[str]] = op.get("items") or {}
-    wanted = set(kinds) if kinds is not None else {"brave", "tavily", "deepseek", "serpapi", "cf_access"}
 
     out: Dict[str, Any] = {
         "brave_key": None, "tavily_key": None, "deepseek_key": None, "serpapi_keys": [],
@@ -176,12 +193,16 @@ def _resolve_from_1password(op: Dict[str, Any], kinds: Optional[Iterable[str]] =
     }
 
     def first(kind: str, field_names: Iterable[str]) -> Tuple[Optional[str], Optional[str]]:
+        errs: List[str] = []
         for title in items.get(kind, []) or []:
-            item = _op_get_item(runner, vault, title, timeout_s)
+            item = _op_get_item(runner, vault, title, timeout_s, errors=errs)
             if item:
                 value = _field_value(item, field_names)
                 if value:
+                    _OP_DIAGNOSTICS.pop(kind, None)
                     return value, title
+        if errs:
+            _OP_DIAGNOSTICS[kind] = errs[0]
         return None, None
 
     if "brave" in wanted:
@@ -199,18 +220,23 @@ def _resolve_from_1password(op: Dict[str, Any], kinds: Optional[Iterable[str]] =
 
     if "serpapi" in wanted:
         serp_sources: List[str] = []
+        errs: List[str] = []
         for title in items.get("serpapi", []) or []:
-            item = _op_get_item(runner, vault, title, timeout_s)
+            item = _op_get_item(runner, vault, title, timeout_s, errors=errs)
             value = _field_value(item, ("credential", "api_key", "password")) if item else None
             if value and value not in out["serpapi_keys"]:
                 out["serpapi_keys"].append(value)
                 serp_sources.append(f"1password:{title}")
         if serp_sources:
             out["sources"]["serpapi_keys"] = serp_sources
+            _OP_DIAGNOSTICS.pop("serpapi", None)
+        elif errs:
+            _OP_DIAGNOSTICS["serpapi"] = errs[0]
 
     if "cf_access" in wanted:
+        errs = []
         for title in items.get("cf_access", []) or []:
-            item = _op_get_item(runner, vault, title, timeout_s)
+            item = _op_get_item(runner, vault, title, timeout_s, errors=errs)
             if not item:
                 continue
             cid = _field_value(item, ("client_id", "cf_access_client_id", "cf-access-client-id", "username"))
@@ -218,7 +244,10 @@ def _resolve_from_1password(op: Dict[str, Any], kinds: Optional[Iterable[str]] =
             if cid and sec:
                 out["cf_client_id"], out["cf_client_secret"] = cid, sec
                 out["sources"]["cf_access"] = f"1password:{title}"
+                _OP_DIAGNOSTICS.pop("cf_access", None)
                 break
+        if "cf_access" not in out["sources"] and errs:
+            _OP_DIAGNOSTICS["cf_access"] = errs[0]
     return out
 
 
@@ -394,7 +423,7 @@ def resolve_searxng_cf_access() -> Tuple[Resolved, Resolved]:
             return Resolved(str(c), f"token_file:{path}"), Resolved(str(s), f"token_file:{path}")
     cid, sec = _from_1password("cf_client_id"), _from_1password("cf_client_secret")
     if cid.found and sec.found:
-        label = (_op_credentials().get("sources") or {}).get("cf_access", "1password:cache")
+        label = (_op_credentials(kinds=("cf_access",)).get("sources") or {}).get("cf_access", "1password:cache")
         return Resolved(cid.value, label), Resolved(sec.value, label)
     return _NOT_FOUND, _NOT_FOUND
 
@@ -408,18 +437,27 @@ def search_preset() -> str:
     return get_settings().default_preset
 
 
+def _format_missing(kind: str, resolved_source: str) -> str:
+    if resolved_source == _NONE and kind in _OP_DIAGNOSTICS:
+        return f"{_NONE} ({_OP_DIAGNOSTICS[kind]})"
+    return resolved_source
+
+
 def credential_provenance() -> Dict[str, Any]:
     """Where each credential came from — labels only, never values."""
     serp_keys, serp_sources = resolve_serpapi_keys()
     cid, _sec = resolve_searxng_cf_access()
     settings = get_settings()
     return {
-        "brave": resolve_brave().source,
-        "tavily": resolve_tavily().source,
-        "deepseek": resolve_deepseek().source,
-        "serpapi": {"keys": len(serp_keys), "sources": serp_sources},
+        "brave": _format_missing("brave", resolve_brave().source),
+        "tavily": _format_missing("tavily", resolve_tavily().source),
+        "deepseek": _format_missing("deepseek", resolve_deepseek().source),
+        "serpapi": {
+            "keys": len(serp_keys),
+            "sources": serp_sources or ([f"{_NONE} ({_OP_DIAGNOSTICS['serpapi']})"] if "serpapi" in _OP_DIAGNOSTICS else []),
+        },
         "searxng_base_url": settings.provenance.get("providers.searxng.base_url", "default"),
-        "searxng_cf_access": cid.source,
+        "searxng_cf_access": _format_missing("cf_access", cid.source),
         "residential_proxy": f"scripts_dir:{settings.path('providers.residential_proxy.scripts_dir')}",
         "config_file": str(settings.config_path) if settings.config_loaded else f"{_NONE} ({settings.config_path})",
     }

@@ -105,6 +105,67 @@ class TestCredentialDiscovery(unittest.TestCase):
     def test_real_cache_file_untouched_by_this_suite(self):
         self.assertTrue(sandbox.real_cache_untouched())
 
+    def test_onepassword_timeout_floor_and_lazy_per_kind_resolution(self):
+        self.assertGreaterEqual(settings_mod.DEFAULTS["credentials"]["onepassword"]["item_timeout_s"], 20)
+        calls_log = sandbox.SANDBOX_DIR / "op_calls_lazy.log"
+        calls_log.unlink(missing_ok=True)
+        runner = sandbox.SANDBOX_DIR / "fake_op_lazy.py"
+        runner.write_text(
+            "import sys, json, pathlib\n"
+            "title = sys.argv[sys.argv.index('get') + 1]\n"
+            f"pathlib.Path({str(calls_log)!r}).open('a').write(title + '\\n')\n"
+            "print(json.dumps({'fields': [{'id': 'credential', 'value': 'sk-ds-lazy-0001'}]}))\n",
+            encoding="utf-8",
+        )
+        conf = sandbox.SANDBOX_DIR / "cfg_lazy.json"
+        cache = sandbox.SANDBOX_DIR / "op_cache_lazy" / "credentials_cache.json"
+        conf.write_text(json.dumps({"credentials": {
+            "env_files": [], "token_files": [],
+            "onepassword": {"enabled": True, "runner": str(runner), "cache_file": str(cache)},
+        }}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_SEARCH_CONFIG": str(conf)}):
+            settings_mod.reset_settings()
+            r = cfg.resolve_deepseek()
+        self.assertEqual(r.value, "sk-ds-lazy-0001")
+        recorded = calls_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(recorded), 1, f"expected only 1 deepseek lookup, got: {recorded}")
+        self.assertIn("DeepSeek", recorded[0])
+
+    def test_missing_runner_and_timeout_surface_in_provenance(self):
+        conf_missing = sandbox.SANDBOX_DIR / "cfg_missing_runner.json"
+        conf_missing.write_text(json.dumps({"credentials": {
+            "env_files": [], "token_files": [],
+            "onepassword": {
+                "enabled": True,
+                "runner": str(sandbox.SANDBOX_DIR / "does_not_exist_op.py"),
+                "cache_file": str(sandbox.SANDBOX_DIR / "op_cache_missing" / "credentials_cache.json"),
+            },
+        }}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_SEARCH_CONFIG": str(conf_missing)}):
+            settings_mod.reset_settings()
+            cfg.reset_credential_cache()
+            prov = cfg.credential_provenance()
+        self.assertIn("runner missing", prov["deepseek"])
+
+        runner_slow = sandbox.SANDBOX_DIR / "fake_op_slow.py"
+        runner_slow.write_text("import time; time.sleep(2)\n", encoding="utf-8")
+        conf_slow = sandbox.SANDBOX_DIR / "cfg_slow_runner.json"
+        conf_slow.write_text(json.dumps({"credentials": {
+            "env_files": [], "token_files": [],
+            "onepassword": {
+                "enabled": True,
+                "runner": str(runner_slow),
+                "item_timeout_s": 0.1,
+                "cache_file": str(sandbox.SANDBOX_DIR / "op_cache_slow" / "credentials_cache.json"),
+            },
+        }}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_SEARCH_CONFIG": str(conf_slow)}):
+            settings_mod.reset_settings()
+            cfg.reset_credential_cache()
+            prov = cfg.credential_provenance()
+        self.assertIn("timeout", prov["deepseek"])
+        self.assertIn("item_timeout_s", prov["deepseek"])
+
 
 if __name__ == "__main__":
     unittest.main()
