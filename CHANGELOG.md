@@ -1,5 +1,10 @@
 # Changelog
 
+## [2026-12-04] - 2026-12-04
+
+### Fixes
+- Surface 1password timeout/missing-runner diagnostics and guard lazy lookup (`c154e6a`)
+
 ## [1.2.0] - 2026-11-14
 
 ### Added
