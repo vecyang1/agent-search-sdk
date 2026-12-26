@@ -132,6 +132,8 @@ class TestCliProcess(unittest.TestCase):
         self.assertFalse(payload["billable"])
 
     def test_image_direct_loopback_scenarios(self):
+        sentinel = "cli-sentinel-" + "key-554433"
+        long_b64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw" * 3
         state = {"mode": "ok", "requests": []}
 
         class Handler(BaseHTTPRequestHandler):
@@ -142,33 +144,35 @@ class TestCliProcess(unittest.TestCase):
                 if state["mode"] == "risk":
                     data = json.dumps({"error": {"message": "Content Exists Risk"}}).encode("utf-8")
                     self.send_response(400)
+                elif state["mode"] == "leak_400":
+                    data = json.dumps({"error": {"message": f"bad request {sentinel} {long_b64}"}}).encode("utf-8")
+                    self.send_response(400)
                 elif state["mode"] == "empty":
                     data = json.dumps({"results": []}).encode("utf-8")
                     self.send_response(200)
                 else:
-                    data = json.dumps({
-                        "results": [
-                            {
-                                "title": "Mountain Sunrise",
-                                "url": "https://example.com/mountain",
-                                "snippet": "Alpine peak at dawn.",
-                                "rerank_score": 2.1,
-                                "authority": 3,
-                                "site_name": "Alpine Hub",
-                                "date": "2026-12-25T08:00:00+08:00",
-                                "image": {
-                                    "originurl": "https://origin.example.com/mountain.jpg",
-                                    "url": "https://proxy.example.com/mountain-proxy",
-                                    "thumbnail_url": "https://proxy.example.com/mountain-thumb",
-                                    "image_alt": "Sunrise peak",
-                                },
-                                "content": [
-                                    {"type": "text", "text": "Peak description"},
-                                    {"type": "image", "img_url": "https://proxy.example.com/inline.jpg", "img_alt": "Inline peak"},
-                                ],
-                            }
-                        ]
-                    }).encode("utf-8")
+                    row = {
+                        "title": "Mountain Sunrise",
+                        "url": "https://example.com/mountain",
+                        "snippet": "Alpine peak at dawn.",
+                        "rerank_score": 2.1,
+                        "authority": 3,
+                        "site_name": "Alpine Hub",
+                        "date": "2026-12-25T08:00:00+08:00",
+                        "image": {
+                            "originurl": "https://origin.example.com/mountain.jpg",
+                            "url": "https://proxy.example.com/mountain-proxy",
+                            "thumbnail_url": "https://proxy.example.com/mountain-thumb",
+                            "image_alt": "Sunrise peak",
+                        },
+                        "content": [
+                            {"type": "text", "text": "Peak description"},
+                            {"type": "image", "img_url": "https://proxy.example.com/inline.jpg", "img_alt": "Inline peak"},
+                        ],
+                    }
+                    if state["mode"] == "leak_200":
+                        row["echo"] = f"{sentinel} {long_b64}"
+                    data = json.dumps({"results": [row]}).encode("utf-8")
                     self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -195,7 +199,7 @@ class TestCliProcess(unittest.TestCase):
             },
         }), encoding="utf-8")
         key_name = "DEEPSEEK_API_KEY"
-        env = {"AGENT_SEARCH_CONFIG": str(cfg_file), key_name: "loopback-test-placeholder"}
+        env = {"AGENT_SEARCH_CONFIG": str(cfg_file), key_name: sentinel}
         try:
             # 1. text_to_image JSON and text output
             p_json = run_cli("image", "--query", "mountain sunrise", "--count", "3", "--json", env_extra=env)
@@ -253,6 +257,24 @@ class TestCliProcess(unittest.TestCase):
             self.assertTrue(empty_payload["success"])
             self.assertFalse(empty_payload["billable"])
             self.assertEqual(empty_payload["total_results"], 0)
+
+            # 4b. B-03 redaction: 200 excludes raw & leaks nothing; 400 redacts sentinel and base64
+            state["mode"] = "leak_200"
+            p_leak_ok = run_cli("image", "--query", "echo test", "--json", env_extra=env)
+            self.assertEqual(p_leak_ok.returncode, 0, p_leak_ok.stderr)
+            leak_ok_payload = json.loads(p_leak_ok.stdout)
+            self.assertNotIn("raw", leak_ok_payload["results"][0])
+            self.assertNotIn(sentinel, p_leak_ok.stdout + p_leak_ok.stderr)
+            self.assertNotIn(long_b64, p_leak_ok.stdout + p_leak_ok.stderr)
+
+            state["mode"] = "leak_400"
+            p_leak_err = run_cli("image", "--query", "err test", "--json", env_extra=env)
+            self.assertEqual(p_leak_err.returncode, 1)
+            leak_err_payload = json.loads(p_leak_err.stdout)
+            self.assertEqual(leak_err_payload["error_code"], "INVALID_REQUEST")
+            self.assertFalse(leak_err_payload["billable"])
+            self.assertNotIn(sentinel, p_leak_err.stdout + p_leak_err.stderr)
+            self.assertNotIn(long_b64, p_leak_err.stdout + p_leak_err.stderr)
 
             # 5. Conflicts make 0 HTTP calls
             before_conflicts = len(state["requests"])

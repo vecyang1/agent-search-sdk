@@ -11,9 +11,12 @@ import json
 import math
 import struct
 import tempfile
+import threading
 import unittest
 import urllib.error
+import urllib.request
 import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -77,10 +80,11 @@ def _make_webp_vp8(width: int, height: int) -> bytes:
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
-def _make_webp_vp8l(width: int, height: int) -> bytes:
+def _make_webp_vp8l(width: int, height: int, *, include_padding: bool = True) -> bytes:
     bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
     payload = b"\x2f" + struct.pack("<I", bits)
-    vp8l_chunk = b"VP8L" + struct.pack("<I", len(payload)) + payload
+    pad = b"\x00" if include_padding and (len(payload) & 1) else b""
+    vp8l_chunk = b"VP8L" + struct.pack("<I", len(payload)) + payload + pad
     body = b"WEBP" + vp8l_chunk
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
@@ -534,22 +538,24 @@ class TestDeepSeekImageSearch(unittest.TestCase):
         self.assertTrue(res.billable)
         self.assertEqual(res.results[0].title, "Recovered")
 
-    @patch("urllib.request.urlopen")
-    def test_fetch_image_proxy_strips_auth_and_maps_410_and_404(self, mock_urlopen):
-        mock_urlopen.return_value = _mock_http_response(
+    @patch("urllib.request.build_opener")
+    def test_fetch_image_proxy_strips_auth_and_maps_410_and_404(self, mock_build_opener):
+        mock_opener = MagicMock()
+        mock_build_opener.return_value = mock_opener
+        mock_opener.open.return_value = _mock_http_response(
             _make_png(16, 16),
             headers={"Content-Type": "image/png"},
         )
         body, content_type = fetch_image_proxy("https://proxy.example.com/opaque-image")
         self.assertTrue(body.startswith(b"\x89PNG"))
         self.assertEqual(content_type, "image/png")
-        req = mock_urlopen.call_args.args[0]
+        req = mock_opener.open.call_args.args[0]
         header_keys = {k.lower() for k, _v in req.header_items()} | {k.lower() for k in req.headers}
         self.assertNotIn("authorization", header_keys)
         self.assertNotIn("x-api-key", header_keys)
 
-        mock_urlopen.reset_mock()
-        mock_urlopen.side_effect = _http_error("https://proxy.example.com/expired", 410, "gone")
+        mock_opener.open.reset_mock()
+        mock_opener.open.side_effect = _http_error("https://proxy.example.com/expired", 410, "gone")
         with self.assertRaises(DeepSeekAPIError) as ctx_410:
             fetch_image_proxy("https://proxy.example.com/expired")
         self.assertEqual(ctx_410.exception.status_code, 410)
@@ -558,24 +564,24 @@ class TestDeepSeekImageSearch(unittest.TestCase):
         self.assertFalse(ctx_410.exception.billable)
         self.assertIn("7", str(ctx_410.exception))
         self.assertIn("origin_url", str(ctx_410.exception))
-        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertEqual(mock_opener.open.call_count, 1)
 
-        mock_urlopen.reset_mock()
-        mock_urlopen.side_effect = _http_error("https://proxy.example.com/bad", 404, "not found")
+        mock_opener.open.reset_mock()
+        mock_opener.open.side_effect = _http_error("https://proxy.example.com/bad", 404, "not found")
         with self.assertRaises(DeepSeekAPIError) as ctx_404:
             fetch_image_proxy("https://proxy.example.com/bad")
         self.assertEqual(ctx_404.exception.status_code, 404)
         self.assertEqual(ctx_404.exception.error_code, "PROXY_IMAGE_INVALID")
         self.assertFalse(ctx_404.exception.retryable)
         self.assertFalse(ctx_404.exception.billable)
-        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertEqual(mock_opener.open.call_count, 1)
 
-        mock_urlopen.reset_mock()
-        mock_urlopen.side_effect = None
+        mock_opener.open.reset_mock()
+        mock_opener.open.side_effect = None
         for bad_url in ("file:///tmp/a.png", "https://user:pass@proxy.example.com/a.png"):
             with self.assertRaises(ValueError):
                 fetch_image_proxy(bad_url)
-        self.assertEqual(mock_urlopen.call_count, 0)
+        self.assertEqual(mock_opener.open.call_count, 0)
 
     def test_client_exposes_search_images_method(self):
         client = SearchClient(preset="deepseek")
@@ -584,6 +590,257 @@ class TestDeepSeekImageSearch(unittest.TestCase):
             res = client.search_images(query="ocean", count=2)
         self.assertEqual(res.query, "ocean")
         mock_fn.assert_called_once()
+
+    # --- Commit 2 regressions: B-01 PNG, B-02 WebP/GIF/JPEG, B-03 redaction, proxy redirects ---
+
+    @patch("urllib.request.urlopen")
+    def test_b01_png_container_chunk_chain_and_crc_rejections(self, mock_urlopen):
+        ihdr_data = struct.pack(">IIBBBBB", 10, 10, 8, 2, 0, 0, 0)
+        ihdr_chunk = _png_chunk(b"IHDR", ihdr_data)
+        idat_chunk = _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00", level=0))
+        iend_chunk = _png_chunk(b"IEND", b"")
+        sig = b"\x89PNG\r\n\x1a\n"
+
+        bad_ihdr_crc = ihdr_chunk[:-1] + bytes([ihdr_chunk[-1] ^ 0xFF])
+        bad_idat_crc = idat_chunk[:-1] + bytes([idat_chunk[-1] ^ 0xFF])
+        ihdr_len_12 = struct.pack(">I", 12) + b"IHDR" + ihdr_data[:12] + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr_data[:12]) & 0xFFFFFFFF)
+        corrupt_tail_overflow = struct.pack(">I", 0xFFFFFFFF) + b"tEXt" + b"junk"
+        non_empty_iend = _png_chunk(b"IEND", b"\x00")
+
+        malformed = [
+            ("truncated_ihdr_24b", sig + ihdr_chunk[:16]),
+            ("ihdr_length_12", sig + ihdr_len_12 + idat_chunk + iend_chunk),
+            ("bad_ihdr_crc", sig + bad_ihdr_crc + idat_chunk + iend_chunk),
+            ("bad_idat_crc", sig + ihdr_chunk + bad_idat_crc + iend_chunk),
+            ("trailing_overflow_chunk", sig + ihdr_chunk + idat_chunk + corrupt_tail_overflow),
+            ("missing_idat", sig + ihdr_chunk + iend_chunk),
+            ("missing_iend", sig + ihdr_chunk + idat_chunk),
+            ("trailing_bytes_after_iend", sig + ihdr_chunk + idat_chunk + iend_chunk + b"garbage"),
+            ("non_empty_iend", sig + ihdr_chunk + idat_chunk + non_empty_iend),
+        ]
+        for name, data in malformed:
+            with self.subTest(png=name), self.assertRaises(ValueError):
+                search_images(image_base64=base64.b64encode(data).decode("ascii"), api_key="dummy-key-value")
+        self.assertEqual(mock_urlopen.call_count, 0)
+
+    @patch("urllib.request.urlopen")
+    def test_b02_webp_riff_size_padding_and_gif_jpeg_truncations(self, mock_urlopen):
+        valid_vp8x = _make_webp_vp8x(10, 10)
+        riff_too_large = b"RIFF" + struct.pack("<I", 1000) + valid_vp8x[8:]
+        trailing_junk = valid_vp8x + b"JUNK"
+        vp8x_chunk_oob = b"RIFF" + struct.pack("<I", 4 + 18) + b"WEBP" + b"VP8X" + struct.pack("<I", 50) + valid_vp8x[20:]
+        vp8l_no_pad = _make_webp_vp8l(10, 10, include_padding=False)
+        vp8x_plus_bad_chunk = (
+            b"RIFF" + struct.pack("<I", len(valid_vp8x[8:]) + 10) + valid_vp8x[8:]
+            + b"EXIF" + struct.pack("<I", 20) + b"ab"
+        )
+        gif_truncated_10b = b"GIF89a" + struct.pack("<HH", 16, 16)
+        gif_truncated_gct = b"GIF89a" + struct.pack("<HHBBB", 16, 16, 0x82, 0, 0) + b"\x00" * 6
+        jpeg_short_sof = b"\xff\xd8\xff\xc0" + struct.pack(">H", 7) + b"\x08\x00\x10\x00\x10"
+        jpeg_trailing_trunc = _make_jpeg(16, 16)[:-2] + b"\xff\xe1\x00\x20short"
+
+        malformed = [
+            ("webp_riff_size_1000_len_30", riff_too_large),
+            ("webp_trailing_junk", trailing_junk),
+            ("webp_chunk_oob", vp8x_chunk_oob),
+            ("webp_vp8l_missing_pad", vp8l_no_pad),
+            ("webp_bad_extra_chunk", vp8x_plus_bad_chunk),
+            ("gif_truncated_10b", gif_truncated_10b),
+            ("gif_truncated_gct", gif_truncated_gct),
+            ("jpeg_short_sof", jpeg_short_sof),
+            ("jpeg_trailing_truncated_marker", jpeg_trailing_trunc),
+        ]
+        for name, data in malformed:
+            with self.subTest(image=name), self.assertRaises(ValueError):
+                search_images(image_base64=base64.b64encode(data).decode("ascii"), api_key="dummy-key-value")
+        self.assertEqual(mock_urlopen.call_count, 0)
+
+    @patch("time.sleep")
+    @patch("urllib.request.urlopen")
+    def test_b03_error_body_and_raw_payload_redaction(self, mock_urlopen, _mock_sleep):
+        sentinel = "qa-sentinel-" + "token-99887766"
+        sk_like = "sk-" + "live9988776655443322"
+        long_b64 = base64.b64encode(b"secret-image-bytes-" * 8).decode("ascii")
+        self.assertGreaterEqual(len(long_b64), 100)
+        data_uri = f"data:image/png;base64,{long_b64}"
+
+        error_cases = [
+            (400, f'{{"error":{{"message":"Content Exists Risk echoed {sentinel} {sk_like} {long_b64}"}}}}', "CONTENT_EXISTS_RISK"),
+            (400, f'{{"error":{{"message":"bad req {sentinel} {data_uri}"}}}}', "INVALID_REQUEST"),
+            (401, f"unauthorized Bearer {sentinel} {long_b64}", "AUTH_ERROR"),
+            (402, f"insufficient balance key={sentinel} b64={long_b64}", "INSUFFICIENT_BALANCE"),
+            (403, f"forbidden x-api-key: {sentinel} {long_b64}", "AUTH_ERROR"),
+            (504, f"gateway timeout {sentinel} {sk_like} {long_b64}", "UPSTREAM_TIMEOUT"),
+        ]
+        for status, body_text, expected_code in error_cases:
+            with self.subTest(status=status, code=expected_code):
+                mock_urlopen.reset_mock()
+                mock_urlopen.side_effect = _http_error("https://api.deepseek.com/v1/tools/search", status, body_text)
+                with self.assertRaises(DeepSeekAPIError) as ctx:
+                    search_images(query="redact", api_key=sentinel, max_retries=0)
+                self.assertEqual(ctx.exception.error_code, expected_code)
+                self.assertFalse(ctx.exception.billable)
+                for leak in (sentinel, sk_like, long_b64):
+                    self.assertNotIn(leak, str(ctx.exception))
+                    self.assertNotIn(leak, ctx.exception.body_excerpt)
+
+        mock_urlopen.reset_mock()
+        mock_urlopen.side_effect = None
+        mock_urlopen.return_value = _mock_http_response({
+            "results": [
+                {
+                    "title": "Result With Echo",
+                    "url": "https://example.com/page",
+                    "snippet": "Normal snippet",
+                    "image": {
+                        "originurl": "https://origin.example.com/photo.jpg",
+                        "url": "https://proxy.example.com/opaque-200",
+                    },
+                    "echo": f"{sentinel} Bearer {sk_like} {long_b64}",
+                    "nested": {"base64": long_b64, "api_key": sentinel, "safe": "kept"},
+                }
+            ]
+        })
+        res = search_images(query="redact ok", api_key=sentinel)
+        self.assertTrue(res.billable)
+        raw_dump = json.dumps(res.results[0].raw)
+        for leak in (sentinel, sk_like, long_b64):
+            self.assertNotIn(leak, raw_dump)
+        self.assertEqual(res.results[0].raw["nested"]["safe"], "kept")
+        self.assertEqual(res.results[0].image.origin_url, "https://origin.example.com/photo.jpg")
+
+    def test_fetch_image_proxy_loopback_redirects_and_redaction(self):
+        from search_sdk.deepseek_tools import _ProxyRedirectHandler
+
+        png_data = _make_png(16, 16)
+        sentinel = "qa-proxy-" + "sentinel-112233"
+        long_b64 = base64.b64encode(b"proxy-secret-bytes-" * 8).decode("ascii")
+        target_log: list[dict] = []
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                target_log.append({
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                })
+                if self.path == "/img.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png_data)))
+                    self.end_headers()
+                    self.wfile.write(png_data)
+                    return
+                if self.path == "/expired":
+                    body = f"gone {sentinel} {long_b64}".encode()
+                    self.send_response(410)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        target_srv = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_port = target_srv.server_address[1]
+        target_thread = threading.Thread(target=target_srv.serve_forever, daemon=True)
+        target_thread.start()
+
+        hop_log: list[dict] = []
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hop_log.append({
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                })
+                locations = {
+                    "/r302-same": f"http://127.0.0.1:{redirect_port}/final.png",
+                    "/r307-cross": f"http://127.0.0.1:{target_port}/img.png",
+                    "/r-file": "file:///etc/passwd",
+                    "/r-ftp": "ftp://example.com/a.png",
+                    "/r-userinfo": f"http://user:pass@127.0.0.1:{target_port}/secret",
+                }
+                if self.path == "/final.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png_data)))
+                    self.end_headers()
+                    self.wfile.write(png_data)
+                    return
+                if self.path in locations:
+                    status = 307 if self.path == "/r307-cross" else 302
+                    self.send_response(status)
+                    self.send_header("Location", locations[self.path])
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        redirect_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirect_port = redirect_srv.server_address[1]
+        redirect_thread = threading.Thread(target=redirect_srv.serve_forever, daemon=True)
+        redirect_thread.start()
+
+        try:
+            body, ctype = fetch_image_proxy(f"http://127.0.0.1:{redirect_port}/r302-same")
+            self.assertEqual(body, png_data)
+            self.assertEqual(ctype, "image/png")
+
+            body_cross, ctype_cross = fetch_image_proxy(f"http://127.0.0.1:{redirect_port}/r307-cross")
+            self.assertEqual(body_cross, png_data)
+            self.assertEqual(ctype_cross, "image/png")
+
+            for entry in hop_log + target_log:
+                self.assertNotIn("authorization", entry["headers"])
+                self.assertNotIn("x-api-key", entry["headers"])
+
+            target_calls_before_bad = len(target_log)
+            for bad_path in ("/r-file", "/r-ftp", "/r-userinfo"):
+                with self.subTest(redirect=bad_path), self.assertRaises(DeepSeekAPIError) as ctx_bad:
+                    fetch_image_proxy(f"http://127.0.0.1:{redirect_port}{bad_path}")
+                self.assertIsNone(ctx_bad.exception.status_code)
+                self.assertEqual(ctx_bad.exception.error_code, "INVALID_URL")
+                self.assertFalse(ctx_bad.exception.retryable)
+                self.assertFalse(ctx_bad.exception.billable)
+                self.assertNotIn("user:pass", str(ctx_bad.exception))
+            self.assertEqual(len(target_log), target_calls_before_bad)
+
+            key_env = "DEEPSEEK_" + "API_KEY"
+            with patch.dict("os.environ", {key_env: sentinel}), self.assertRaises(DeepSeekAPIError) as ctx_410:
+                fetch_image_proxy(f"http://127.0.0.1:{target_port}/expired")
+            self.assertEqual(ctx_410.exception.status_code, 410)
+            self.assertEqual(ctx_410.exception.error_code, "PROXY_IMAGE_EXPIRED")
+            self.assertIn("7", str(ctx_410.exception))
+            self.assertIn("origin_url", str(ctx_410.exception))
+            self.assertNotIn(sentinel, str(ctx_410.exception))
+            self.assertNotIn(long_b64, str(ctx_410.exception))
+            self.assertNotIn(sentinel, ctx_410.exception.body_excerpt)
+            self.assertNotIn(long_b64, ctx_410.exception.body_excerpt)
+
+            handler = _ProxyRedirectHandler()
+            orig_req = urllib.request.Request(
+                f"http://127.0.0.1:{redirect_port}/r302-same",
+                headers={"Authorization": f"Bearer {sentinel}", "x-api-key": sentinel, "Accept": "image/*"},
+            )
+            orig_req.add_unredirected_header("Proxy-Authorization", f"Basic {sentinel}")
+            redirected = handler.redirect_request(orig_req, None, 302, "Found", {}, f"http://127.0.0.1:{target_port}/img.png")
+            all_keys = {k.lower() for k in redirected.headers} | {k.lower() for k in redirected.unredirected_hdrs}
+            self.assertNotIn("authorization", all_keys)
+            self.assertNotIn("x-api-key", all_keys)
+            self.assertNotIn("proxy-authorization", all_keys)
+            self.assertIn("accept", all_keys)
+        finally:
+            redirect_srv.shutdown()
+            redirect_srv.server_close()
+            target_srv.shutdown()
+            target_srv.server_close()
 
 
 if __name__ == "__main__":

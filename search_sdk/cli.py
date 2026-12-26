@@ -14,6 +14,8 @@ from .config import credential_provenance
 from .deepseek_tools import (
     _DEFAULT_IMAGE_PROMPT,
     DeepSeekAPIError,
+    _collect_secrets,
+    _sanitize_secret_text,
     fetch_url,
     resolve_image_engine,
     reverse_image_search,
@@ -250,18 +252,19 @@ def _emit_image_error(args: argparse.Namespace, exc: Exception) -> int:
         error_code = "RUNTIME_ERROR"
     else:
         error_code = "INVALID_REQUEST"
+    safe_error = _sanitize_secret_text(str(exc), secrets=_collect_secrets())
     if args.json:
         payload: dict[str, object] = {
             "success": False,
             "error_code": error_code,
             "billable": False,
-            "error": str(exc),
+            "error": safe_error,
         }
         if args.image_path is not None:
             payload["image_path"] = args.image_path
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        sys.stderr.write(f"agent-search image: {exc}\n")
+        sys.stderr.write(f"agent-search image: {safe_error}\n")
     return 1
 
 
@@ -312,7 +315,7 @@ def _run_image(args: argparse.Namespace) -> int:
         return _emit_image_error(args, exc)
 
     if args.json:
-        print(direct_res.model_dump_json(indent=2))
+        print(direct_res.model_dump_json(indent=2, exclude={"results": {"__all__": {"raw"}}}))
         return 0 if direct_res.success else 1
 
     print(

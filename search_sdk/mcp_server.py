@@ -19,6 +19,8 @@ from search_sdk.config import credential_provenance  # noqa: E402
 from search_sdk.deepseek_tools import (
     _DEFAULT_IMAGE_PROMPT,
     DeepSeekAPIError,
+    _collect_secrets,
+    _sanitize_secret_text,
     resolve_image_engine,
 )
 from search_sdk.doctor import run_doctor  # noqa: E402
@@ -145,7 +147,7 @@ def agent_image_search(
             ori_question=ori_question,
             localization=localization,
             need_content=need_content,
-        ).model_dump()
+        ).model_dump(exclude={"results": {"__all__": {"raw"}}})
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         if isinstance(exc, DeepSeekAPIError):
             error_code = exc.error_code
@@ -159,7 +161,7 @@ def agent_image_search(
             "success": False,
             "error_code": error_code,
             "billable": False,
-            "error": str(exc),
+            "error": _sanitize_secret_text(str(exc), secrets=_collect_secrets()),
         }
 
 

@@ -5,9 +5,15 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
+import re
 import struct
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+import zlib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
@@ -43,11 +49,104 @@ _DIRECT_MIN_COUNT = 1
 _DIRECT_MAX_COUNT = 50
 _DEFAULT_DIRECT_IMAGE_TIMEOUT_S = 20.0
 _DIRECT_RETRY_STATUSES = (429, 503)
+_BODY_EXCERPT_CHARS = 500
+_BODY_SANITIZE_SCAN_BYTES = 65_536
 _JPEG_SOF_MARKERS = frozenset({
     0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
     0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
 })
+_AUTH_HEADER_NAMES = frozenset({"authorization", "x-api-key", "proxy-authorization"})
+_SENSITIVE_KEY_TOKENS = ("authorization", "x-api-key", "api_key", "apikey", "api-key", "token", "secret", "password", "credential")
+_DATA_URI_B64_RE = re.compile(
+    r"data:[a-zA-Z0-9.+/-]+(?:;[a-zA-Z0-9=._-]+)*;base64,[A-Za-z0-9+/=_-]+",
+    re.IGNORECASE,
+)
+_KV_BASE64_RE = re.compile(
+    r'(?i)(["\']?base64["\']?\s*[:=]\s*["\']?)([A-Za-z0-9+/=_-]{16,})(["\']?)',
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+([^\s\"',;\]}]+)")
+_HEADER_SECRET_RE = re.compile(
+    r"(?i)\b(authorization|x-api-key|proxy-authorization)(\s*[:=]\s*[\"']?)([^\r\n\"',;}]+)",
+)
+_KV_SECRET_RE = re.compile(
+    r"""(?i)(["']?(?:[a-z0-9_.-]*(?:api_key|apikey|api-key|access_token|auth_token|token|secret|password|credential|key))["']?\s*[:=]\s*["']?)((?!null\b|none\b|true\b|false\b|\[REDACTED\])[^\s"',;\]}]+)""",
+)
+_KEY_PREFIX_RE = re.compile(r"\b(?:sk|ds|rk|ak)-[A-Za-z0-9._-]{6,}\b")
+_LONG_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{62,}[A-Za-z0-9+/=]{2,}(?![A-Za-z0-9+/=])")
 _DEFAULT_IMAGE_PROMPT = "请以图搜图，识别图片内容并找出原始出处和相关网页链接。"
+
+
+def _collect_secrets(*extra: str | None) -> tuple[str, ...]:
+    candidates: list[str] = []
+    for raw in (*extra, os.environ.get("DEEPSEEK_API_KEY")):
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if len(cleaned) >= 4 and cleaned not in candidates:
+            candidates.append(cleaned)
+    return tuple(candidates)
+
+
+def _sanitize_secret_text(text: str, *, secrets: Iterable[str] = ()) -> str:
+    if not text:
+        return ""
+    out = str(text)
+    expanded: list[str] = []
+    for secret in secrets:
+        if not isinstance(secret, str):
+            continue
+        s = secret.strip()
+        if len(s) < 4:
+            continue
+        expanded.append(s)
+        quoted = urllib.parse.quote(s, safe="")
+        if quoted != s:
+            expanded.append(quoted)
+    for token in sorted(set(expanded), key=len, reverse=True):
+        out = out.replace(token, "[REDACTED]")
+    out = _DATA_URI_B64_RE.sub("[REDACTED_BASE64]", out)
+    out = _KV_BASE64_RE.sub(r"\1[REDACTED_BASE64]\3", out)
+    out = _BEARER_RE.sub(r"\1 [REDACTED]", out)
+    out = _HEADER_SECRET_RE.sub(r"\1\2[REDACTED]", out)
+    out = _KV_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = _KEY_PREFIX_RE.sub("[REDACTED]", out)
+    out = _LONG_BASE64_RE.sub("[REDACTED_BASE64]", out)
+    return out
+
+
+def _is_sensitive_key(key: str) -> bool:
+    low = key.lower()
+    if low == "base64":
+        return False
+    return any(tok in low for tok in _SENSITIVE_KEY_TOKENS)
+
+
+def _sanitize_value(value: Any, *, secrets: Iterable[str] = ()) -> Any:
+    secret_tuple = tuple(secrets)
+    if isinstance(value, str):
+        return _sanitize_secret_text(value, secrets=secret_tuple)
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str.lower() == "base64" and isinstance(v, str) and v:
+                cleaned[key_str] = "[REDACTED_BASE64]"
+            elif _is_sensitive_key(key_str) and v is not None and not isinstance(v, bool):
+                cleaned[key_str] = "[REDACTED]"
+            else:
+                cleaned[key_str] = _sanitize_value(v, secrets=secret_tuple)
+        return cleaned
+    if isinstance(value, list):
+        return [_sanitize_value(item, secrets=secret_tuple) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_value(item, secrets=secret_tuple) for item in value)
+    return value
+
+
+def _safe_http_body_excerpt(body: bytes, *, secrets: Iterable[str] = ()) -> str:
+    raw = (body or b"")[:_BODY_SANITIZE_SCAN_BYTES]
+    decoded = raw.decode("utf-8", errors="replace")
+    return _sanitize_secret_text(decoded, secrets=secrets)[:_BODY_EXCERPT_CHARS]
 
 
 class DeepSeekAPIError(RuntimeError):
@@ -62,13 +161,17 @@ class DeepSeekAPIError(RuntimeError):
         retryable: bool = False,
         billable: bool = False,
         body_excerpt: str = "",
+        secrets: Iterable[str] = (),
     ):
-        super().__init__(message)
+        secret_tuple = tuple(secrets) if secrets else _collect_secrets()
+        safe_message = _sanitize_secret_text(message, secrets=secret_tuple)
+        safe_excerpt = _sanitize_secret_text(body_excerpt, secrets=secret_tuple)[:_BODY_EXCERPT_CHARS]
+        super().__init__(safe_message)
         self.status_code = status_code
         self.error_code = error_code
         self.retryable = retryable
         self.billable = billable
-        self.body_excerpt = body_excerpt
+        self.body_excerpt = safe_excerpt
 
 
 def _validate_direct_image_url(url: str) -> str:
@@ -79,31 +182,137 @@ def _validate_direct_image_url(url: str) -> str:
         raise ValueError(f"image_url exceeds {_DIRECT_MAX_URL_CHARS} characters (got {len(cleaned)})")
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"image_url must use http or https scheme: {url!r}")
+        raise ValueError(f"image_url must use http or https scheme (got {parsed.scheme or 'none'!r})")
     if not parsed.hostname:
-        raise ValueError(f"image_url must include a valid host: {url!r}")
+        raise ValueError("image_url must include a valid host")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("image_url must not contain embedded credentials")
     return cleaned
 
 
+def _strip_auth_headers(req: urllib.request.Request) -> None:
+    for header_map in (req.headers, req.unredirected_hdrs):
+        for header_name in list(header_map):
+            if header_name.lower() in _AUTH_HEADER_NAMES:
+                header_map.pop(header_name, None)
+
+
+class _ProxyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce http/https-only, credential-free redirect targets and strip auth headers."""
+
+    def _validate_target(self, newurl: str, fp: Any) -> str:
+        try:
+            return _validate_direct_image_url(newurl)
+        except ValueError as exc:
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            raise DeepSeekAPIError(
+                f"Unsafe redirect target blocked: {exc}",
+                status_code=None,
+                error_code="INVALID_URL",
+                retryable=False,
+                billable=False,
+            ) from exc
+
+    def http_error_302(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any):
+        raw_location = headers.get("location") if headers is not None else None
+        if raw_location is None and headers is not None:
+            raw_location = headers.get("uri")
+        if not raw_location:
+            return None
+        resolved = urllib.parse.urljoin(req.full_url, str(raw_location).strip())
+        self._validate_target(resolved, fp)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ):
+        clean_url = self._validate_target(newurl, fp)
+        new_req = super().redirect_request(req, fp, code, msg, headers, clean_url)
+        if new_req is not None:
+            _strip_auth_headers(new_req)
+        return new_req
+
+
 def _inspect_png(raw: bytes) -> tuple[str, int, int]:
-    if len(raw) < 24 or raw[12:16] != b"IHDR":
-        raise ValueError("Invalid PNG header: missing IHDR chunk")
-    width, height = struct.unpack(">II", raw[16:24])
+    total = len(raw)
+    if total < 33 or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Invalid PNG header: truncated or bad signature")
+    view = memoryview(raw)
+    pos = 8
+    width: int | None = None
+    height: int | None = None
+    has_idat = False
+    has_iend = False
+
+    while pos < total:
+        if pos + 12 > total:
+            raise ValueError("Invalid PNG structure: truncated chunk header or CRC")
+        chunk_len = struct.unpack(">I", raw[pos:pos + 4])[0]
+        chunk_type = raw[pos + 4:pos + 8]
+        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in chunk_type):
+            raise ValueError("Invalid PNG structure: non-ASCII chunk type")
+        if chunk_len > total - pos - 12:
+            raise ValueError("Invalid PNG structure: chunk length exceeds file bounds")
+        data_start = pos + 8
+        data_end = data_start + chunk_len
+        stored_crc = struct.unpack(">I", raw[data_end:data_end + 4])[0]
+        computed_crc = zlib.crc32(view[pos + 4:data_end]) & 0xFFFFFFFF
+        if computed_crc != stored_crc:
+            raise ValueError(f"Invalid PNG structure: CRC32 mismatch in {chunk_type.decode('ascii')} chunk")
+
+        if pos == 8:
+            if chunk_type != b"IHDR" or chunk_len != 13:
+                raise ValueError("Invalid PNG header: first chunk must be 13-byte IHDR")
+            width, height = struct.unpack(">II", raw[data_start:data_start + 8])
+        elif chunk_type == b"IHDR":
+            raise ValueError("Invalid PNG structure: duplicate IHDR chunk")
+        elif chunk_type == b"IDAT":
+            has_idat = True
+        elif chunk_type == b"IEND":
+            if chunk_len != 0:
+                raise ValueError("Invalid PNG structure: IEND chunk must be empty")
+            if data_end + 4 != total:
+                raise ValueError("Invalid PNG structure: trailing bytes after IEND")
+            has_iend = True
+            pos = data_end + 4
+            break
+
+        pos = data_end + 4
+
+    if width is None or height is None or not has_idat or not has_iend or pos != total:
+        raise ValueError("Invalid PNG structure: missing required IHDR, IDAT, or IEND chunk")
     return "image/png", width, height
 
 
 def _inspect_gif(raw: bytes) -> tuple[str, int, int]:
-    if len(raw) < 10:
+    total = len(raw)
+    if total < 14:
         raise ValueError("Invalid GIF header: truncated logical screen descriptor")
     width, height = struct.unpack("<HH", raw[6:10])
+    packed = raw[10]
+    if packed & 0x80:
+        gct_size = 3 * (2 ** ((packed & 0x07) + 1))
+        if 13 + gct_size >= total:
+            raise ValueError("Invalid GIF header: truncated global color table")
     return "image/gif", width, height
 
 
 def _inspect_jpeg(raw: bytes) -> tuple[str, int, int]:
     idx = 2
     total = len(raw)
+    dims: tuple[int, int] | None = None
     while idx < total:
         if raw[idx] != 0xFF:
             raise ValueError("Invalid JPEG structure: expected marker prefix")
@@ -113,56 +322,74 @@ def _inspect_jpeg(raw: bytes) -> tuple[str, int, int]:
             break
         marker = raw[idx]
         idx += 1
-        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
             continue
-        if marker == 0xDA:
+        if marker == 0xD9:
             break
         if idx + 2 > total:
             raise ValueError("Invalid JPEG structure: truncated segment length")
         seg_len = struct.unpack(">H", raw[idx:idx + 2])[0]
         if seg_len < 2 or idx + seg_len > total:
             raise ValueError("Invalid JPEG structure: invalid segment length")
+        if marker == 0xDA:
+            break
         if marker in _JPEG_SOF_MARKERS:
-            if seg_len < 7:
+            if seg_len < 8:
                 raise ValueError("Invalid JPEG structure: truncated SOF segment")
-            height, width = struct.unpack(">HH", raw[idx + 3:idx + 7])
-            return "image/jpeg", width, height
+            if dims is None:
+                height, width = struct.unpack(">HH", raw[idx + 3:idx + 7])
+                dims = (width, height)
         idx += seg_len
-    raise ValueError("Invalid JPEG header: missing SOF frame dimensions")
+    if dims is None:
+        raise ValueError("Invalid JPEG header: missing SOF frame dimensions")
+    return "image/jpeg", dims[0], dims[1]
 
 
 def _inspect_webp(raw: bytes) -> tuple[str, int, int]:
-    if len(raw) < 16 or raw[8:12] != b"WEBP":
-        raise ValueError("Invalid WebP header: missing WEBP signature")
-    offset = 12
     total = len(raw)
-    while offset + 8 <= total:
+    if total < 16 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+        raise ValueError("Invalid WebP header: missing RIFF/WEBP signature")
+    riff_size = struct.unpack("<I", raw[4:8])[0]
+    if riff_size < 4 or riff_size + 8 != total:
+        raise ValueError("Invalid WebP container: RIFF declared size does not match file length")
+
+    offset = 12
+    dims: tuple[int, int] | None = None
+    while offset < total:
+        if offset + 8 > total:
+            raise ValueError("Invalid WebP container: truncated chunk header")
         fourcc = raw[offset:offset + 4]
         chunk_size = struct.unpack("<I", raw[offset + 4:offset + 8])[0]
+        padded_size = chunk_size + (chunk_size & 1)
+        if padded_size > total - offset - 8:
+            raise ValueError("Invalid WebP container: chunk length or padding exceeds file bounds")
         data_start = offset + 8
-        data_end = data_start + chunk_size
-        if data_end > total:
-            raise ValueError("Invalid WebP header: truncated chunk payload")
         if fourcc == b"VP8X":
-            if chunk_size < 10:
-                raise ValueError("Invalid WebP VP8X chunk: truncated canvas size")
-            width = 1 + int.from_bytes(raw[data_start + 4:data_start + 7], "little")
-            height = 1 + int.from_bytes(raw[data_start + 7:data_start + 10], "little")
-            return "image/webp", width, height
-        if fourcc == b"VP8L":
+            if chunk_size != 10:
+                raise ValueError("Invalid WebP VP8X chunk: expected 10-byte payload")
+            if dims is None:
+                width = 1 + int.from_bytes(raw[data_start + 4:data_start + 7], "little")
+                height = 1 + int.from_bytes(raw[data_start + 7:data_start + 10], "little")
+                dims = (width, height)
+        elif fourcc == b"VP8L":
             if chunk_size < 5 or raw[data_start] != 0x2F:
                 raise ValueError("Invalid WebP VP8L chunk signature")
-            bits = struct.unpack("<I", raw[data_start + 1:data_start + 5])[0]
-            width = (bits & 0x3FFF) + 1
-            height = ((bits >> 14) & 0x3FFF) + 1
-            return "image/webp", width, height
-        if fourcc == b"VP8 ":
+            if dims is None:
+                bits = struct.unpack("<I", raw[data_start + 1:data_start + 5])[0]
+                width = (bits & 0x3FFF) + 1
+                height = ((bits >> 14) & 0x3FFF) + 1
+                dims = (width, height)
+        elif fourcc == b"VP8 ":
             if chunk_size < 10 or raw[data_start + 3:data_start + 6] != b"\x9d\x01\x2a":
                 raise ValueError("Invalid WebP VP8 chunk signature")
-            w_raw, h_raw = struct.unpack("<HH", raw[data_start + 6:data_start + 10])
-            return "image/webp", w_raw & 0x3FFF, h_raw & 0x3FFF
-        offset = data_end + (chunk_size & 1)
-    raise ValueError("Invalid WebP header: missing VP8/VP8L/VP8X chunk")
+            if dims is None:
+                w_raw, h_raw = struct.unpack("<HH", raw[data_start + 6:data_start + 10])
+                dims = (w_raw & 0x3FFF, h_raw & 0x3FFF)
+        offset += 8 + padded_size
+
+    if offset != total or dims is None:
+        raise ValueError("Invalid WebP header: missing VP8/VP8L/VP8X chunk")
+    return "image/webp", dims[0], dims[1]
 
 
 def _inspect_image_bytes(raw: bytes) -> tuple[str, int, int]:
@@ -211,10 +438,11 @@ def _validate_text_field(value: str, field_name: str) -> str:
     return value
 
 
-def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
+def _map_direct_http_error(exc: sdk_http.HTTPStatusError, *, secrets: Iterable[str] = ()) -> DeepSeekAPIError:
+    secret_tuple = tuple(secrets) if secrets else _collect_secrets()
     status = exc.status
-    excerpt = exc.body_text
-    if status == 400 and "content exists risk" in excerpt.lower():
+    excerpt = _safe_http_body_excerpt(exc.body, secrets=secret_tuple)
+    if status == 400 and "content exists risk" in exc.body.decode("utf-8", errors="replace").lower():
         return DeepSeekAPIError(
             f"DeepSeek Image Search blocked by content moderation (HTTP 400): {excerpt}",
             status_code=400,
@@ -222,6 +450,7 @@ def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
             retryable=False,
             billable=False,
             body_excerpt=excerpt,
+            secrets=secret_tuple,
         )
     if status == 400:
         return DeepSeekAPIError(
@@ -231,6 +460,7 @@ def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
             retryable=False,
             billable=False,
             body_excerpt=excerpt,
+            secrets=secret_tuple,
         )
     if status in (401, 403):
         return DeepSeekAPIError(
@@ -240,6 +470,7 @@ def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
             retryable=False,
             billable=False,
             body_excerpt=excerpt,
+            secrets=secret_tuple,
         )
     if status == 402:
         return DeepSeekAPIError(
@@ -249,6 +480,7 @@ def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
             retryable=False,
             billable=False,
             body_excerpt=excerpt,
+            secrets=secret_tuple,
         )
     if status == 429:
         return DeepSeekAPIError(
@@ -258,6 +490,7 @@ def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
             retryable=True,
             billable=False,
             body_excerpt=excerpt,
+            secrets=secret_tuple,
         )
     if status == 503:
         return DeepSeekAPIError(
@@ -267,6 +500,7 @@ def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
             retryable=True,
             billable=False,
             body_excerpt=excerpt,
+            secrets=secret_tuple,
         )
     if status == 504:
         return DeepSeekAPIError(
@@ -276,6 +510,7 @@ def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
             retryable=False,
             billable=False,
             body_excerpt=excerpt,
+            secrets=secret_tuple,
         )
     return DeepSeekAPIError(
         f"DeepSeek Image Search HTTP {status}: {excerpt}",
@@ -284,6 +519,7 @@ def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
         retryable=False,
         billable=False,
         body_excerpt=excerpt,
+        secrets=secret_tuple,
     )
 
 
@@ -453,6 +689,7 @@ def search_images(
     )
     start = time.perf_counter()
 
+    secrets = _collect_secrets(key)
     try:
         resp = sdk_http.request(
             f"{endpoint_base}/v1/tools/search",
@@ -467,7 +704,7 @@ def search_images(
         )
         data = resp.json()
     except sdk_http.HTTPStatusError as exc:
-        raise _map_direct_http_error(exc) from exc
+        raise _map_direct_http_error(exc, secrets=secrets) from exc
     except sdk_http.TransportError as exc:
         raise DeepSeekAPIError(
             f"DeepSeek Image Search network error: {exc}",
@@ -475,6 +712,7 @@ def search_images(
             error_code="NETWORK_ERROR",
             retryable=False,
             billable=False,
+            secrets=secrets,
         ) from exc
     except ValueError as exc:
         raise DeepSeekAPIError(
@@ -483,6 +721,7 @@ def search_images(
             error_code="INVALID_RESPONSE",
             retryable=False,
             billable=False,
+            secrets=secrets,
         ) from exc
 
     if not isinstance(data, dict):
@@ -492,6 +731,7 @@ def search_images(
             error_code="INVALID_RESPONSE",
             retryable=False,
             billable=False,
+            secrets=secrets,
         )
 
     raw_results = data.get("results") or []
@@ -502,6 +742,7 @@ def search_images(
             error_code="INVALID_RESPONSE",
             retryable=False,
             billable=False,
+            secrets=secrets,
         )
 
     items: list[ImageSearchResultItem] = []
@@ -530,7 +771,7 @@ def search_images(
             site_icon=str(entry["site_icon"]) if entry.get("site_icon") is not None else None,
             published_date=str(entry["date"]) if entry.get("date") is not None else None,
             content_blocks=parse_image_content_blocks(entry.get("content")),
-            raw=entry,
+            raw=_sanitize_value(entry, secrets=secrets),
         ))
 
     return DirectImageSearchResponse(
@@ -557,57 +798,79 @@ def fetch_image_proxy(url: str, *, timeout: float | None = None) -> tuple[bytes,
     req_timeout = float(
         timeout if timeout is not None else cfg.get("image_search_timeout_s", _DEFAULT_DIRECT_IMAGE_TIMEOUT_S)
     )
-    policy = sdk_http.RetryPolicy(max_retries=0, retry_statuses=())
+    secrets = _collect_secrets()
+    req = urllib.request.Request(
+        target,
+        method="GET",
+        headers={"User-Agent": sdk_http.default_user_agent()},
+    )
+    _strip_auth_headers(req)
+    opener = urllib.request.build_opener(_ProxyRedirectHandler())
     try:
-        resp = sdk_http.request(
-            target,
-            method="GET",
-            headers=None,
-            timeout=req_timeout,
-            policy=policy,
-        )
-    except sdk_http.HTTPStatusError as exc:
-        if exc.status == 410:
+        with opener.open(req, timeout=req_timeout) as resp:
+            body = resp.read()
+            raw_headers = getattr(resp, "headers", None)
+            header_dict = {str(k): str(v) for k, v in raw_headers.items()} if raw_headers is not None else {}
+    except DeepSeekAPIError:
+        raise
+    except urllib.error.HTTPError as exc:
+        try:
+            err_body = exc.read()
+        except OSError:
+            err_body = b""
+        finally:
+            try:
+                exc.close()
+            except OSError:
+                pass
+        status = int(exc.code)
+        excerpt = _safe_http_body_excerpt(err_body, secrets=secrets)
+        if status == 410:
             raise DeepSeekAPIError(
                 "Proxy image URL has expired after 7 days (HTTP 410). Re-run search or use image.origin_url.",
                 status_code=410,
                 error_code="PROXY_IMAGE_EXPIRED",
                 retryable=False,
                 billable=False,
-                body_excerpt=exc.body_text,
+                body_excerpt=excerpt,
+                secrets=secrets,
             ) from exc
-        if exc.status == 404:
+        if status == 404:
             raise DeepSeekAPIError(
                 "Proxy image URL is invalid or tampered (HTTP 404).",
                 status_code=404,
                 error_code="PROXY_IMAGE_INVALID",
                 retryable=False,
                 billable=False,
-                body_excerpt=exc.body_text,
+                body_excerpt=excerpt,
+                secrets=secrets,
             ) from exc
         raise DeepSeekAPIError(
-            f"Proxy image fetch failed (HTTP {exc.status}): {exc.body_text}",
-            status_code=exc.status,
-            error_code="INVALID_REQUEST" if 400 <= exc.status < 500 else "UPSTREAM_ERROR",
+            f"Proxy image fetch failed (HTTP {status}): {excerpt}",
+            status_code=status,
+            error_code="INVALID_REQUEST" if 400 <= status < 500 else "UPSTREAM_ERROR",
             retryable=False,
             billable=False,
-            body_excerpt=exc.body_text,
+            body_excerpt=excerpt,
+            secrets=secrets,
         ) from exc
-    except sdk_http.TransportError as exc:
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
         raise DeepSeekAPIError(
-            f"Proxy image fetch network error: {exc}",
+            f"Proxy image fetch network error: {reason}",
             status_code=None,
             error_code="NETWORK_ERROR",
             retryable=False,
             billable=False,
+            secrets=secrets,
         ) from exc
 
     content_type = "application/octet-stream"
-    for k, v in resp.headers.items():
+    for k, v in header_dict.items():
         if k.lower() == "content-type" and v:
             content_type = v.split(";", 1)[0].strip()
             break
-    return resp.body, content_type
+    return body, content_type
 
 
 def _validate_public_http_url(url: str) -> str:
