@@ -6,10 +6,26 @@ import concurrent.futures
 import sys
 import time
 import urllib.parse
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
-from .models import SearchResult, SearchResponse, ProviderHealth, FetchResponse, ImageSearchResponse
-from .deepseek_tools import fetch_url as _deepseek_fetch_url, reverse_image_search as _deepseek_reverse_image_search
+from .deepseek_tools import (
+    fetch_url as _deepseek_fetch_url,
+)
+from .deepseek_tools import (
+    reverse_image_search as _deepseek_reverse_image_search,
+)
+from .deepseek_tools import (
+    search_images as _deepseek_search_images,
+)
+from .models import (
+    DirectImageSearchResponse,
+    FetchResponse,
+    ImageRegion,
+    ImageSearchResponse,
+    ProviderHealth,
+    SearchResponse,
+    SearchResult,
+)
 from .providers import PROVIDER_REGISTRY
 from .providers.base import BaseSearchProvider
 from .settings import DEFAULTS, Settings, get_settings
@@ -236,3 +252,35 @@ class SearchClient:
     ) -> ImageSearchResponse:
         """Reverse-search a local image via DeepSeek Flash + deepseek_web_search."""
         return _deepseek_reverse_image_search(image_path, prompt=prompt, timeout=timeout, thinking=thinking)
+
+    def search_images(
+        self,
+        *,
+        query: str | None = None,
+        image_path: str | None = None,
+        image_url: str | None = None,
+        image_base64: str | None = None,
+        region: ImageRegion | dict[str, float] | None = None,
+        search_type: Literal["text_to_image", "image_to_image"] | None = None,
+        count: int = 10,
+        ori_question: str | None = None,
+        localization: str | None = None,
+        need_content: bool = False,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+    ) -> DirectImageSearchResponse:
+        """Direct image search via DeepSeek POST /v1/tools/search."""
+        return _deepseek_search_images(
+            query=query,
+            image_path=image_path,
+            image_url=image_url,
+            image_base64=image_base64,
+            region=region,
+            search_type=search_type,
+            count=count,
+            ori_question=ori_question,
+            localization=localization,
+            need_content=need_content,
+            timeout=timeout,
+            max_retries=max_retries,
+        )

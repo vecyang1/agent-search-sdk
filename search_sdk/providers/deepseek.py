@@ -12,7 +12,7 @@ from ..models import SearchResult
 from ..settings import get_settings
 
 _MAX_RESULTS = 50
-_MAX_QUERY_CHARS = 128
+_MAX_QUERY_CHARS = 10_000
 
 
 class DeepSeekSearchProvider(BaseSearchProvider):
@@ -54,7 +54,9 @@ class DeepSeekSearchProvider(BaseSearchProvider):
             "need_content": bool(kwargs.get("need_content", False)),
         }
         if kwargs.get("ori_question"):
-            payload["ori_question"] = str(kwargs["ori_question"])[:_MAX_QUERY_CHARS]
+            ori = str(kwargs["ori_question"]).strip()
+            if ori:
+                payload["ori_question"] = ori[:_MAX_QUERY_CHARS].strip()
         if kwargs.get("localization"):
             payload["localization"] = str(kwargs["localization"])
 

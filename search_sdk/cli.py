@@ -11,7 +11,16 @@ from typing import List, Optional
 from . import __version__
 from .client import SearchClient, provider_names
 from .config import credential_provenance
-from .deepseek_tools import fetch_url, reverse_image_search
+from .deepseek_tools import (
+    _DEFAULT_IMAGE_PROMPT,
+    DeepSeekAPIError,
+    _collect_secrets,
+    _sanitize_secret_text,
+    fetch_url,
+    resolve_image_engine,
+    reverse_image_search,
+    search_images,
+)
 from .doctor import run_doctor
 from .settings import config_path_from_env, get_settings, reset_settings, write_example_config
 
@@ -48,10 +57,19 @@ def _build_parser() -> argparse.ArgumentParser:
     f.add_argument("--timeout", type=float, default=None, help="Request timeout in seconds")
     f.add_argument("--json", action="store_true", help="Output JSON response")
 
-    img = sub.add_parser("image", help="Reverse-search a local image via DeepSeek web search tool")
-    img.add_argument("image_path", help="Local PNG, JPEG, WebP, or GIF path")
-    img.add_argument("--prompt", default="请以图搜图，识别图片内容并找出原始出处和相关网页链接。", help="Prompt for image search")
-    img.add_argument("--thinking", action="store_true", help="Enable DeepSeek thinking mode")
+    img = sub.add_parser("image", help="Image search via DeepSeek direct API or legacy agent mode")
+    img.add_argument("image_path", nargs="?", default=None, help="Local PNG, JPEG, WebP, or GIF path")
+    img.add_argument("--query", "-q", default=None, help="Query text for text_to_image or optional hint for image_to_image")
+    img.add_argument("--url", default=None, help="Public HTTP(S) image URL for direct image_to_image")
+    img.add_argument("--region", default=None, help="Crop box: x1,y1,x2,y2 or JSON {x_min,y_min,x_max,y_max}")
+    img.add_argument("--count", "-n", type=int, default=10, help="Max results for direct image search (1-50, default: 10)")
+    img.add_argument("--ori-question", default=None, help="Original user question context (1-10000 chars)")
+    img.add_argument("--localization", default=None, help="Optional IP localization hint")
+    img.add_argument("--need-content", action="store_true", help="Request interleaved content blocks in direct mode")
+    img.add_argument("--type", dest="search_type", choices=["auto", "text_to_image", "image_to_image"], default="auto", help="Direct image search type (default: auto)")
+    img.add_argument("--engine", choices=["direct", "agent"], default=None, help="Engine routing (default: agent if --prompt/--thinking, else direct)")
+    img.add_argument("--prompt", default=None, help="Prompt for legacy agent reverse image search")
+    img.add_argument("--thinking", action="store_true", help="Enable DeepSeek thinking mode (agent engine only)")
     img.add_argument("--timeout", type=float, default=None, help="Request timeout in seconds")
     img.add_argument("--json", action="store_true", help="Output JSON response")
 
@@ -204,24 +222,127 @@ def _run_fetch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_region_arg(raw: str | None) -> dict[str, float] | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        raise ValueError("region must not be empty")
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("region JSON must be an object with x_min, y_min, x_max, y_max")
+        return parsed
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 4:
+        raise ValueError("region must be x1,y1,x2,y2 or a JSON object")
+    try:
+        x_min, y_min, x_max, y_max = (float(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError("region coordinates must be finite numbers") from exc
+    return {"x_min": x_min, "y_min": y_min, "x_max": x_max, "y_max": y_max}
+
+
+def _emit_image_error(args: argparse.Namespace, exc: Exception) -> int:
+    if isinstance(exc, DeepSeekAPIError):
+        error_code = exc.error_code
+    elif isinstance(exc, FileNotFoundError):
+        error_code = "FILE_NOT_FOUND"
+    elif isinstance(exc, RuntimeError):
+        error_code = "RUNTIME_ERROR"
+    else:
+        error_code = "INVALID_REQUEST"
+    safe_error = _sanitize_secret_text(str(exc), secrets=_collect_secrets())
+    if args.json:
+        payload: dict[str, object] = {
+            "success": False,
+            "error_code": error_code,
+            "billable": False,
+            "error": safe_error,
+        }
+        if args.image_path is not None:
+            payload["image_path"] = args.image_path
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        sys.stderr.write(f"agent-search image: {safe_error}\n")
+    return 1
+
+
 def _run_image(args: argparse.Namespace) -> int:
     try:
-        res = reverse_image_search(args.image_path, prompt=args.prompt, timeout=args.timeout, thinking=args.thinking)
-    except (RuntimeError, ValueError, FileNotFoundError) as exc:
-        if args.json:
-            print(json.dumps({"success": False, "image_path": args.image_path, "error": str(exc)}, ensure_ascii=False, indent=2))
-        else:
-            sys.stderr.write(f"agent-search image: {exc}\n")
-        return 1
+        region = _parse_region_arg(args.region)
+        chosen_engine = resolve_image_engine(
+            engine=args.engine,
+            prompt=args.prompt,
+            thinking=args.thinking,
+            query=args.query,
+            image_url=args.url,
+            region=region,
+        )
+        if chosen_engine == "agent":
+            if not args.image_path:
+                raise ValueError("agent engine requires image_path")
+            res = reverse_image_search(
+                args.image_path,
+                prompt=args.prompt or _DEFAULT_IMAGE_PROMPT,
+                timeout=args.timeout,
+                thinking=args.thinking,
+            )
+            if args.json:
+                print(res.model_dump_json(indent=2))
+                return 0 if res.success else 1
+            print(res.answer)
+            if res.image_urls:
+                print("\nURLs:")
+                for u in res.image_urls:
+                    print(f"- {u}")
+            return 0 if res.success else 1
+
+        search_type = None if args.search_type == "auto" else args.search_type
+        direct_res = search_images(
+            query=args.query,
+            image_path=args.image_path,
+            image_url=args.url,
+            region=region,
+            search_type=search_type,
+            count=args.count,
+            ori_question=args.ori_question,
+            localization=args.localization,
+            need_content=args.need_content,
+            timeout=args.timeout,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        return _emit_image_error(args, exc)
+
     if args.json:
-        print(res.model_dump_json(indent=2))
-        return 0 if res.success else 1
-    print(res.answer)
-    if res.image_urls:
-        print("\nURLs:")
-        for u in res.image_urls:
-            print(f"- {u}")
-    return 0 if res.success else 1
+        print(direct_res.model_dump_json(indent=2, exclude={"results": {"__all__": {"raw"}}}))
+        return 0 if direct_res.success else 1
+
+    print(
+        f"DeepSeek Image Search [{direct_res.search_type}] | "
+        f"results={direct_res.total_results} | billable={direct_res.billable} | "
+        f"time={direct_res.execution_time_ms}ms"
+    )
+    print(f"Notice: {direct_res.proxy_url_notice}")
+    if not direct_res.results:
+        print("No results found.")
+        return 0 if direct_res.success else 1
+    for i, item in enumerate(direct_res.results, 1):
+        print(
+            f"\n{i:2d}. {item.title or '(untitled)'} "
+            f"[rerank_score={item.rerank_score}, authority={item.authority}]"
+        )
+        if item.url:
+            print(f"    Page URL: {item.url}")
+        if item.image.origin_url:
+            print(f"    Origin URL: {item.image.origin_url}")
+        if item.image.proxy_url:
+            print(f"    Proxy URL (expires 7d / HTTP 410): {item.image.proxy_url}")
+        if item.image.thumbnail_url:
+            print(f"    Thumbnail Proxy URL (expires 7d / HTTP 410): {item.image.thumbnail_url}")
+        if item.snippet:
+            print(f"    Snippet: {item.snippet.replace(chr(10), ' ').strip()[:_SNIPPET_CHARS]}")
+    return 0 if direct_res.success else 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:
