@@ -10,7 +10,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -127,6 +129,152 @@ class TestCliProcess(unittest.TestCase):
         payload = json.loads(p.stdout)
         self.assertFalse(payload["success"])
         self.assertIn("not found", payload["error"].lower())
+        self.assertFalse(payload["billable"])
+
+    def test_image_direct_loopback_scenarios(self):
+        state = {"mode": "ok", "requests": []}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                state["requests"].append({"path": self.path, "body": body})
+                if state["mode"] == "risk":
+                    data = json.dumps({"error": {"message": "Content Exists Risk"}}).encode("utf-8")
+                    self.send_response(400)
+                elif state["mode"] == "empty":
+                    data = json.dumps({"results": []}).encode("utf-8")
+                    self.send_response(200)
+                else:
+                    data = json.dumps({
+                        "results": [
+                            {
+                                "title": "Mountain Sunrise",
+                                "url": "https://example.com/mountain",
+                                "snippet": "Alpine peak at dawn.",
+                                "rerank_score": 2.1,
+                                "authority": 3,
+                                "site_name": "Alpine Hub",
+                                "date": "2026-12-25T08:00:00+08:00",
+                                "image": {
+                                    "originurl": "https://origin.example.com/mountain.jpg",
+                                    "url": "https://proxy.example.com/mountain-proxy",
+                                    "thumbnail_url": "https://proxy.example.com/mountain-thumb",
+                                    "image_alt": "Sunrise peak",
+                                },
+                                "content": [
+                                    {"type": "text", "text": "Peak description"},
+                                    {"type": "image", "img_url": "https://proxy.example.com/inline.jpg", "img_alt": "Inline peak"},
+                                ],
+                            }
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        cfg_file = sandbox.SANDBOX_DIR / "loopback_config.json"
+        cfg_file.write_text(json.dumps({
+            "credentials": {
+                "env_files": [],
+                "token_files": [],
+                "onepassword": {"enabled": False},
+            },
+            "providers": {
+                "deepseek": {"base_url": f"http://127.0.0.1:{port}"},
+                "residential_proxy": {"scripts_dir": str(sandbox.SANDBOX_DIR / "no-scraper")},
+            },
+        }), encoding="utf-8")
+        key_name = "DEEPSEEK_API_KEY"
+        env = {"AGENT_SEARCH_CONFIG": str(cfg_file), key_name: "loopback-test-placeholder"}
+        try:
+            # 1. text_to_image JSON and text output
+            p_json = run_cli("image", "--query", "mountain sunrise", "--count", "3", "--json", env_extra=env)
+            self.assertEqual(p_json.returncode, 0, p_json.stderr)
+            payload = json.loads(p_json.stdout)
+            self.assertTrue(payload["success"])
+            self.assertTrue(payload["billable"])
+            self.assertEqual(payload["search_type"], "text_to_image")
+            self.assertEqual(state["requests"][-1]["body"]["count"], 3)
+
+            p_text = run_cli("image", "--query", "mountain sunrise", "--count", "3", env_extra=env)
+            self.assertEqual(p_text.returncode, 0, p_text.stderr)
+            self.assertIn("Origin URL", p_text.stdout)
+            self.assertIn("Proxy URL (expires 7d / HTTP 410)", p_text.stdout)
+            self.assertIn("billable", p_text.stdout.lower())
+            self.assertIn("rerank_score", p_text.stdout.lower())
+            self.assertIn("authority", p_text.stdout.lower())
+
+            # 2. image_to_image with --url, comma and JSON --region, --need-content
+            p_csv = run_cli(
+                "image", "--url", "https://example.com/p.jpg",
+                "--region", "0.1,0.2,0.8,0.9", "--need-content", "--json", env_extra=env,
+            )
+            self.assertEqual(p_csv.returncode, 0, p_csv.stderr)
+            csv_body = state["requests"][-1]["body"]
+            self.assertEqual(csv_body["image"]["url"], "https://example.com/p.jpg")
+            self.assertEqual(csv_body["image"]["region"], {"x_min": 0.1, "y_min": 0.2, "x_max": 0.8, "y_max": 0.9})
+            self.assertTrue(csv_body["need_content"])
+            csv_payload = json.loads(p_csv.stdout)
+            self.assertEqual([b["type"] for b in csv_payload["results"][0]["content_blocks"]], ["text", "image"])
+
+            p_reg_json = run_cli(
+                "image", "--url", "https://example.com/p.jpg",
+                "--region", '{"x_min":0.1,"y_min":0.2,"x_max":0.8,"y_max":0.9}', "--json", env_extra=env,
+            )
+            self.assertEqual(p_reg_json.returncode, 0, p_reg_json.stderr)
+            self.assertEqual(state["requests"][-1]["body"]["image"]["region"], {"x_min": 0.1, "y_min": 0.2, "x_max": 0.8, "y_max": 0.9})
+
+            # 3. 400 Content Exists Risk (0 retries)
+            before_risk = len(state["requests"])
+            state["mode"] = "risk"
+            p_risk = run_cli("image", "--query", "blocked query", "--json", env_extra=env)
+            self.assertEqual(p_risk.returncode, 1)
+            risk_payload = json.loads(p_risk.stdout)
+            self.assertFalse(risk_payload["success"])
+            self.assertEqual(risk_payload["error_code"], "CONTENT_EXISTS_RISK")
+            self.assertFalse(risk_payload["billable"])
+            self.assertEqual(len(state["requests"]) - before_risk, 1)
+
+            # 4. 200 empty results
+            state["mode"] = "empty"
+            p_empty = run_cli("image", "--query", "nothing here", "--json", env_extra=env)
+            self.assertEqual(p_empty.returncode, 0, p_empty.stderr)
+            empty_payload = json.loads(p_empty.stdout)
+            self.assertTrue(empty_payload["success"])
+            self.assertFalse(empty_payload["billable"])
+            self.assertEqual(empty_payload["total_results"], 0)
+
+            # 5. Conflicts make 0 HTTP calls
+            before_conflicts = len(state["requests"])
+            for argv in (
+                ("image", "--engine", "direct", "--prompt", "hi", "--query", "cat", "--json"),
+                ("image", "--engine", "agent", "--url", "https://example.com/a.jpg", "--json"),
+                ("image", "--engine", "agent", "--query", "cat", "--json"),
+                ("image", "--type", "text_to_image", "--query", "cat", "--url", "https://example.com/a.jpg", "--json"),
+            ):
+                p_conf = run_cli(*argv, env_extra=env)
+                self.assertEqual(p_conf.returncode, 1, f"expected conflict exit 1 for {argv}: {p_conf.stdout} {p_conf.stderr}")
+                conf_payload = json.loads(p_conf.stdout)
+                self.assertFalse(conf_payload["success"])
+                self.assertFalse(conf_payload["billable"])
+            self.assertEqual(len(state["requests"]), before_conflicts)
+
+            # 6. argparse invalid enum exits 2
+            p_bad_enum = run_cli("image", "--engine", "invalid", env_extra=env)
+            self.assertEqual(p_bad_enum.returncode, 2)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

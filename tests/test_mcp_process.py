@@ -58,6 +58,10 @@ class TestMcpProcess(unittest.TestCase):
             lines.append(read_line())
             send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "agent_search_config", "arguments": {}}})
             lines.append(read_line())
+            send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "agent_image_search", "arguments": {"engine": "direct", "prompt": "describe"}}})
+            lines.append(read_line())
+            send({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "agent_search_config", "arguments": {}}})
+            lines.append(read_line())
             proc.stdin.close()
             try:
                 proc.wait(timeout=15)
@@ -74,8 +78,16 @@ class TestMcpProcess(unittest.TestCase):
         self.assertIn(1, by_id, f"no initialize response; stderr={err.decode(errors='replace')[-800:]}")
         self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-search")
 
-        tools = {t["name"] for t in by_id[2]["result"]["tools"]}
-        self.assertEqual(tools, {"agent_search", "agent_search_doctor", "agent_search_config", "agent_fetch", "agent_image_search"})
+        tool_map = {t["name"]: t for t in by_id[2]["result"]["tools"]}
+        self.assertEqual(set(tool_map), {"agent_search", "agent_search_doctor", "agent_search_config", "agent_fetch", "agent_image_search"})
+        img_schema = tool_map["agent_image_search"]["inputSchema"]
+        expected_props = {
+            "image_path", "prompt", "query", "image_url", "image_base64", "region",
+            "search_type", "count", "ori_question", "localization", "need_content",
+            "engine", "thinking",
+        }
+        self.assertTrue(expected_props.issubset(set(img_schema.get("properties") or {})), img_schema)
+        self.assertEqual(img_schema.get("required") or [], [])
 
         call = by_id[3]["result"]
         self.assertFalse(call.get("isError"), call)
@@ -84,6 +96,16 @@ class TestMcpProcess(unittest.TestCase):
         self.assertEqual(payload["config_path"], str(sandbox.SANDBOX_CONFIG))
         self.assertEqual(payload["credentials"]["brave"], "none")
         self.assertNotIn("secret", json.dumps(payload["settings"]).lower().replace("client_secret", "").replace("secret manager", ""))
+
+        img_err_call = by_id[4]["result"]
+        img_err_text = "".join(c.get("text", "") for c in img_err_call.get("content", []))
+        img_err_payload = json.loads(img_err_text) if img_err_text.startswith("{") else img_err_call.get("structuredContent") or {}
+        self.assertFalse(img_err_payload["success"])
+        self.assertEqual(img_err_payload["error_code"], "INVALID_REQUEST")
+        self.assertFalse(img_err_payload["billable"])
+
+        after_call = by_id[5]["result"]
+        self.assertFalse(after_call.get("isError"), after_call)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,11 @@ if __package__ in (None, ""):  # script mode: make the package importable
 
 from search_sdk.client import SearchClient  # noqa: E402
 from search_sdk.config import credential_provenance  # noqa: E402
+from search_sdk.deepseek_tools import (
+    _DEFAULT_IMAGE_PROMPT,
+    DeepSeekAPIError,
+    resolve_image_engine,
+)
 from search_sdk.doctor import run_doctor  # noqa: E402
 from search_sdk.settings import get_settings  # noqa: E402
 
@@ -94,11 +99,68 @@ def agent_fetch(url: str) -> Dict[str, Any]:
 
 @mcp.tool()
 def agent_image_search(
-    image_path: str,
-    prompt: str = "请以图搜图，识别图片内容并找出原始出处和相关网页链接。",
+    image_path: str | None = None,
+    prompt: str | None = None,
+    query: str | None = None,
+    image_url: str | None = None,
+    image_base64: str | None = None,
+    region: dict[str, float] | None = None,
+    search_type: str | None = None,
+    count: int = 10,
+    ori_question: str | None = None,
+    localization: str | None = None,
+    need_content: bool = False,
+    engine: str | None = None,
+    thinking: bool = False,
 ) -> Dict[str, Any]:
-    """Reverse-search a local image via DeepSeek Flash + deepseek_web_search."""
-    return _get_client().reverse_image_search(image_path=image_path, prompt=prompt).model_dump()
+    """Search images via DeepSeek direct API (default) or legacy Flash web search tool."""
+    try:
+        chosen_engine = resolve_image_engine(
+            engine=engine,
+            prompt=prompt,
+            thinking=thinking,
+            query=query,
+            image_url=image_url,
+            image_base64=image_base64,
+            region=region,
+        )
+        if chosen_engine == "agent":
+            if not image_path:
+                raise ValueError("agent engine requires image_path")
+            return _get_client().reverse_image_search(
+                image_path=image_path,
+                prompt=prompt or _DEFAULT_IMAGE_PROMPT,
+                thinking=thinking,
+            ).model_dump()
+
+        normalized_type = None if search_type in (None, "auto") else search_type
+        return _get_client().search_images(
+            query=query,
+            image_path=image_path,
+            image_url=image_url,
+            image_base64=image_base64,
+            region=region,
+            search_type=normalized_type,
+            count=count,
+            ori_question=ori_question,
+            localization=localization,
+            need_content=need_content,
+        ).model_dump()
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, DeepSeekAPIError):
+            error_code = exc.error_code
+        elif isinstance(exc, FileNotFoundError):
+            error_code = "FILE_NOT_FOUND"
+        elif isinstance(exc, RuntimeError):
+            error_code = "RUNTIME_ERROR"
+        else:
+            error_code = "INVALID_REQUEST"
+        return {
+            "success": False,
+            "error_code": error_code,
+            "billable": False,
+            "error": str(exc),
+        }
 
 
 def main() -> None:

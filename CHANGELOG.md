@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.3.0] - 2026-12-26
+
+### Added
+- **Direct DeepSeek Image Search (`POST /v1/tools/search`)**:
+  - Added strong-typed models in `search_sdk/models.py`: `ImageRegion`, `ImageAsset`, `ImageContentBlock`, `ImageSearchResultItem`, `DirectImageSearchResponse`, and defensive `parse_image_content_blocks()`.
+  - Added `DeepSeekAPIError`, `search_images()` (`text_to_image` / `image_to_image` with optional `image.region` crop box, `count` 1..50, `need_content`, strict pre-flight validation, pure-stdlib PNG/JPEG/GIF/WebP magic-byte and `10..8,192 px` dimension checks up to `32 MiB` images / `48 MiB` JSON body), `fetch_image_proxy()` (auth-header-free fetch mapping HTTP `410` to `PROXY_IMAGE_EXPIRED` and `404` to `PROXY_IMAGE_INVALID`), and `resolve_image_engine()` in `search_sdk/deepseek_tools.py`.
+  - Added `providers.deepseek.image_search_timeout_s = 20.0` in `search_sdk/settings.py` without changing `presets.balanced`.
+  - Exposed `search_images`, `fetch_image_proxy`, `DeepSeekAPIError`, and the new models on `search_sdk` and `SearchClient.search_images()`.
+  - Extended CLI `agent-search image` and MCP tool `agent_image_search` with backward-compatible optional parameters, automatic `direct`/`agent` routing, conflict validation, and structured error reporting while keeping exactly 5 MCP tools and 5 CLI subcommands.
+
+### Fixed
+- **DeepSeek text search 128-character truncation**: Raised `_MAX_QUERY_CHARS` in `search_sdk/providers/deepseek.py` from `128` to `10_000` for both `query` and `ori_question` (clamping inputs above `10_000` chars).
+
 ## [2026-12-04] - 2026-12-04
 
 ### Fixes

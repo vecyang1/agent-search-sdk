@@ -10,8 +10,8 @@
 - Primary users: local agents (Claude Code, Antigravity, Codex) and skills that need a search that never crashes on quota/429/timeout/bot-challenge.
 - Core jobs: cascade search, fusion search, provider health (`doctor`), credential auto-discovery with provenance, effective-config introspection.
 - Out of scope: page fetching/scraping, site-specific logged-in search (→ `smart-search`/opencli), neural search (→ `exa-search`).
-- Current phase: v1.1.0 shipped 2026-09-04 (real-page debug pass, settings layer, honest tests).
-- last_verified: 2026-09-04 — `python3 run_tests.py` 86/86, `tests/test_live.py` 9/9, `doctor --live` 6/6, MCP `tools/call agent_search` answered.
+- Current phase: v1.3.0 (2026-12-26 — DeepSeek direct image search `text_to_image` / `image_to_image`, proxy fetch `410`/`404`, and `10,000`-char query limit fix).
+- last_verified: 2026-12-26 — hermetic suite, loopback CLI process suite, MCP stdio 5-tool suite, and controlled live DeepSeek probes.
 
 ## System Diagram
 
@@ -36,11 +36,11 @@ flowchart LR
 | Credentials | value discovery with source labels; 1Password memo/cache | env, `.env` files, token files, `op_unattended.py` | `~/.cache/agent-search-sdk/credentials_cache.json` (0600, only when non-empty) | `resolve_brave()/brave_api_key()`, `resolve_serpapi_keys()`, `resolve_searxng_cf_access()`, `credential_provenance()` | `search_sdk/config.py` |
 | Transport | retries on 429/503 honouring `Retry-After`, typed errors, UA | settings `http.*` | — | `request()`, `RetryPolicy`, `HTTPStatusError`, `TransportError` | `search_sdk/http.py` |
 | Providers | one class per engine, normalised `SearchResult` | settings `providers.<name>`, credentials | — | `BaseSearchProvider.search/is_configured/health_check`; `PROVIDER_REGISTRY` | `search_sdk/providers/*.py` |
-| DeepSeek Tools | official URL fetch & reverse image search | `DEEPSEEK_API_KEY` / 1Password | — | `fetch_url()`, `reverse_image_search()` | `search_sdk/deepseek_tools.py` |
-| Client | cascade + fusion, presets, skip/raise semantics | settings presets | — | `SearchClient.search/quick_search/fetch/reverse_image_search/register_provider/doctor`, `provider_names()` | `search_sdk/client.py` |
+| DeepSeek Tools | official URL fetch, direct image search (`text_to_image` / `image_to_image`), unauthenticated proxy image fetch, and legacy reverse image search | `DEEPSEEK_API_KEY` / 1Password (none for `fetch_image_proxy`) | — | `fetch_url()`, `search_images()`, `fetch_image_proxy()`, `reverse_image_search()`, `resolve_image_engine()`, `DeepSeekAPIError` | `search_sdk/deepseek_tools.py` |
+| Client | cascade + fusion, presets, skip/raise semantics | settings presets | — | `SearchClient.search/quick_search/fetch/search_images/reverse_image_search/register_provider/doctor`, `provider_names()` | `search_sdk/client.py` |
 | Doctor | health report, cascade, credential provenance | client, config | — | `run_doctor(live)` | `search_sdk/doctor.py` |
-| CLI | `query` (default), `fetch`, `image`, `doctor`, `config show/init/path`, `--version` | argv, settings | config file on `init` | exit 0/1/2 | `search_sdk/cli.py`, `bin/agent-search` |
-| MCP | stdio server; mcp 1.x `FastMCP` / 2.x `MCPServer` | same as client | — | tools `agent_search`, `agent_search_doctor`, `agent_search_config`, `agent_fetch`, `agent_image_search` | `search_sdk/mcp_server.py`, `bin/agent-search-mcp` |
+| CLI | `query` (default), `fetch`, `image` (direct default + legacy agent), `doctor`, `config show/init/path`, `--version` | argv, settings | config file on `init` | exit 0/1/2 | `search_sdk/cli.py`, `bin/agent-search` |
+| MCP | stdio server; mcp 1.x `FastMCP` / 2.x `MCPServer` | same as client | — | 5 tools: `agent_search`, `agent_search_doctor`, `agent_search_config`, `agent_fetch`, `agent_image_search` (extended optional params) | `search_sdk/mcp_server.py`, `bin/agent-search-mcp` |
 
 ## Data And Storage
 
@@ -56,6 +56,7 @@ flowchart LR
 | Service | Purpose | Auth / Secret Route | Owner Module | Failure Mode | Verification |
 | --- | --- | --- | --- | --- | --- |
 | Brave Search API | tier 1 | `BRAVE_API_KEY` (env / .env / 1Password `Brave API (skill backup)`) | providers/brave | 429 at >1 req/s → 1 retry w/ Retry-After | last_verified 2026-09-04 live |
+| DeepSeek Official API | on-demand text search (`10,000` chars), URL fetch, direct image search (`text_to_image` / `image_to_image`), legacy Flash reverse image search (excluded from `balanced`) | `DEEPSEEK_API_KEY` (env / .env / 1Password) | providers/deepseek, deepseek_tools | `400 Content Exists Risk`, `402`, `504` no retry; `429`/`503` retry; proxy URLs expire in 7d (`410`) | last_verified 2026-12-26 live |
 | Tavily | tier 1 (LLM snippets) | `TAVILY_API_KEY` | providers/tavily | 429/402 → skip | 2026-09-04 live |
 | SerpApi | Google SERP, key pool | `SERPAPI_API_KEYS`/`SERPAPI_API_KEY`, 1Password ×3 | providers/serpapi | quota → rotate key | 2026-09-04 live |
 | SearXNG `searx.example.com` | $0 granary | CF Access `client_id`+`credential` (token file / 1Password) | providers/searxng | HTML/redirect = bad token; engine CAPTCHA = 0 results | 2026-09-04 live |

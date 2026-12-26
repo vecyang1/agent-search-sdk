@@ -55,7 +55,10 @@ agent-search "Lan Ha Bay" --fusion --limit 5             # parallel RRF consensu
 agent-search "Cat Ba hotels" --domain tripadvisor.com    # site: filter
 agent-search "DeepSeek OCR API" --provider deepseek      # DeepSeek /v1/tools/search
 agent-search fetch "https://api-docs.deepseek.com/guides/ocr/"  # DeepSeek /v1/tools/fetch -> Markdown
-agent-search image /path/to/image.png --json             # DeepSeek reverse image search
+agent-search image --query "mountain sunrise" --count 3 --json   # DeepSeek direct text_to_image
+agent-search image --url "https://example.com/p.jpg" --region 0.1,0.2,0.8,0.9 --need-content --json
+agent-search image /path/to/image.png --json                     # DeepSeek direct image_to_image
+agent-search image /path/to/image.png --engine agent --json      # legacy Flash reverse image search
 agent-search "q" --provider searxng --on-error raise     # one provider, surface its error
 agent-search "q" --cascade searxng,brave,tavily --json   # custom order, machine-readable
 agent-search doctor --live                               # probe every provider + credential provenance
@@ -81,7 +84,7 @@ strict = SearchClient(preset="stealth_shield").search("q", provider="residential
 
 `bin/agent-search-mcp` launches the stdio server with an interpreter that has
 `mcp` (project `.venv`, `$AGENT_SEARCH_PYTHON`, or `uv run --extra mcp`).
-Tools: `agent_search`, `agent_search_doctor`, `agent_search_config`.
+Tools: `agent_search`, `agent_search_doctor`, `agent_search_config`, `agent_fetch`, `agent_image_search`.
 
 ```bash
 claude mcp add agent-search -- /absolute/path/agent-search-sdk/bin/agent-search-mcp

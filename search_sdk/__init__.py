@@ -1,11 +1,28 @@
 """Agent Search SDK - Ultra-resilient, fail-open search for autonomous AI agents."""
 
-from .models import SearchResult, SearchResponse, ProviderHealth, FetchResponse, ImageSearchResponse
 from .client import SearchClient, canonicalize_url, provider_names
-from .deepseek_tools import fetch_url, reverse_image_search
+from .deepseek_tools import (
+    DeepSeekAPIError,
+    fetch_image_proxy,
+    fetch_url,
+    reverse_image_search,
+    search_images,
+)
+from .models import (
+    DirectImageSearchResponse,
+    FetchResponse,
+    ImageAsset,
+    ImageContentBlock,
+    ImageRegion,
+    ImageSearchResponse,
+    ImageSearchResultItem,
+    ProviderHealth,
+    SearchResponse,
+    SearchResult,
+)
 from .settings import Settings, get_settings, load_settings, reset_settings
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 _DEFAULT_CLIENT = None
 
@@ -60,21 +77,29 @@ def quick_search(
 
 
 __all__ = [
-    "SearchClient",
-    "SearchResult",
-    "SearchResponse",
-    "ProviderHealth",
+    "DeepSeekAPIError",
+    "DirectImageSearchResponse",
     "FetchResponse",
+    "ImageAsset",
+    "ImageContentBlock",
+    "ImageRegion",
     "ImageSearchResponse",
-    "canonicalize_url",
-    "search",
-    "quick_search",
-    "fetch_url",
-    "reverse_image_search",
-    "get_client",
-    "provider_names",
+    "ImageSearchResultItem",
+    "ProviderHealth",
+    "SearchClient",
+    "SearchResponse",
+    "SearchResult",
     "Settings",
+    "canonicalize_url",
+    "fetch_image_proxy",
+    "fetch_url",
+    "get_client",
     "get_settings",
     "load_settings",
+    "provider_names",
+    "quick_search",
     "reset_settings",
+    "reverse_image_search",
+    "search",
+    "search_images",
 ]

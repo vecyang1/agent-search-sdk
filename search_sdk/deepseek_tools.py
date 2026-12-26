@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
+import struct
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from . import http as sdk_http
 from .config import deepseek_api_key
-from .models import FetchResponse, ImageSearchResponse
+from .models import (
+    DEFAULT_PROXY_URL_NOTICE,
+    DirectImageSearchResponse,
+    FetchResponse,
+    ImageAsset,
+    ImageRegion,
+    ImageSearchResponse,
+    ImageSearchResultItem,
+    parse_image_content_blocks,
+)
 from .settings import get_settings
 
 _IMAGE_MIME = {
@@ -22,7 +33,581 @@ _IMAGE_MIME = {
     ".gif": "image/gif",
 }
 _MAX_IMAGE_BYTES = 16 * 1024 * 1024
+_DIRECT_MAX_IMAGE_BYTES = 32 * 1024 * 1024
+_DIRECT_MAX_BODY_BYTES = 48 * 1024 * 1024
+_DIRECT_MIN_IMAGE_PX = 10
+_DIRECT_MAX_IMAGE_PX = 8_192
+_DIRECT_MAX_QUERY_CHARS = 10_000
+_DIRECT_MAX_URL_CHARS = 8_192
+_DIRECT_MIN_COUNT = 1
+_DIRECT_MAX_COUNT = 50
+_DEFAULT_DIRECT_IMAGE_TIMEOUT_S = 20.0
+_DIRECT_RETRY_STATUSES = (429, 503)
+_JPEG_SOF_MARKERS = frozenset({
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+})
 _DEFAULT_IMAGE_PROMPT = "请以图搜图，识别图片内容并找出原始出处和相关网页链接。"
+
+
+class DeepSeekAPIError(RuntimeError):
+    """Typed error raised by DeepSeek direct image search and proxy image fetch."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str = "INVALID_REQUEST",
+        retryable: bool = False,
+        billable: bool = False,
+        body_excerpt: str = "",
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.retryable = retryable
+        self.billable = billable
+        self.body_excerpt = body_excerpt
+
+
+def _validate_direct_image_url(url: str) -> str:
+    cleaned = (url if isinstance(url, str) else "").strip()
+    if not isinstance(url, str) or not cleaned:
+        raise ValueError("image_url must be a non-empty string")
+    if len(cleaned) > _DIRECT_MAX_URL_CHARS:
+        raise ValueError(f"image_url exceeds {_DIRECT_MAX_URL_CHARS} characters (got {len(cleaned)})")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"image_url must use http or https scheme: {url!r}")
+    if not parsed.hostname:
+        raise ValueError(f"image_url must include a valid host: {url!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("image_url must not contain embedded credentials")
+    return cleaned
+
+
+def _inspect_png(raw: bytes) -> tuple[str, int, int]:
+    if len(raw) < 24 or raw[12:16] != b"IHDR":
+        raise ValueError("Invalid PNG header: missing IHDR chunk")
+    width, height = struct.unpack(">II", raw[16:24])
+    return "image/png", width, height
+
+
+def _inspect_gif(raw: bytes) -> tuple[str, int, int]:
+    if len(raw) < 10:
+        raise ValueError("Invalid GIF header: truncated logical screen descriptor")
+    width, height = struct.unpack("<HH", raw[6:10])
+    return "image/gif", width, height
+
+
+def _inspect_jpeg(raw: bytes) -> tuple[str, int, int]:
+    idx = 2
+    total = len(raw)
+    while idx < total:
+        if raw[idx] != 0xFF:
+            raise ValueError("Invalid JPEG structure: expected marker prefix")
+        while idx < total and raw[idx] == 0xFF:
+            idx += 1
+        if idx >= total:
+            break
+        marker = raw[idx]
+        idx += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker == 0xDA:
+            break
+        if idx + 2 > total:
+            raise ValueError("Invalid JPEG structure: truncated segment length")
+        seg_len = struct.unpack(">H", raw[idx:idx + 2])[0]
+        if seg_len < 2 or idx + seg_len > total:
+            raise ValueError("Invalid JPEG structure: invalid segment length")
+        if marker in _JPEG_SOF_MARKERS:
+            if seg_len < 7:
+                raise ValueError("Invalid JPEG structure: truncated SOF segment")
+            height, width = struct.unpack(">HH", raw[idx + 3:idx + 7])
+            return "image/jpeg", width, height
+        idx += seg_len
+    raise ValueError("Invalid JPEG header: missing SOF frame dimensions")
+
+
+def _inspect_webp(raw: bytes) -> tuple[str, int, int]:
+    if len(raw) < 16 or raw[8:12] != b"WEBP":
+        raise ValueError("Invalid WebP header: missing WEBP signature")
+    offset = 12
+    total = len(raw)
+    while offset + 8 <= total:
+        fourcc = raw[offset:offset + 4]
+        chunk_size = struct.unpack("<I", raw[offset + 4:offset + 8])[0]
+        data_start = offset + 8
+        data_end = data_start + chunk_size
+        if data_end > total:
+            raise ValueError("Invalid WebP header: truncated chunk payload")
+        if fourcc == b"VP8X":
+            if chunk_size < 10:
+                raise ValueError("Invalid WebP VP8X chunk: truncated canvas size")
+            width = 1 + int.from_bytes(raw[data_start + 4:data_start + 7], "little")
+            height = 1 + int.from_bytes(raw[data_start + 7:data_start + 10], "little")
+            return "image/webp", width, height
+        if fourcc == b"VP8L":
+            if chunk_size < 5 or raw[data_start] != 0x2F:
+                raise ValueError("Invalid WebP VP8L chunk signature")
+            bits = struct.unpack("<I", raw[data_start + 1:data_start + 5])[0]
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+            return "image/webp", width, height
+        if fourcc == b"VP8 ":
+            if chunk_size < 10 or raw[data_start + 3:data_start + 6] != b"\x9d\x01\x2a":
+                raise ValueError("Invalid WebP VP8 chunk signature")
+            w_raw, h_raw = struct.unpack("<HH", raw[data_start + 6:data_start + 10])
+            return "image/webp", w_raw & 0x3FFF, h_raw & 0x3FFF
+        offset = data_end + (chunk_size & 1)
+    raise ValueError("Invalid WebP header: missing VP8/VP8L/VP8X chunk")
+
+
+def _inspect_image_bytes(raw: bytes) -> tuple[str, int, int]:
+    """Detect supported image format via magic bytes and parse dimensions using stdlib only."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return _inspect_png(raw)
+    if raw.startswith(b"\xff\xd8"):
+        return _inspect_jpeg(raw)
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return _inspect_gif(raw)
+    if raw.startswith(b"RIFF") and len(raw) >= 12 and raw[8:12] == b"WEBP":
+        return _inspect_webp(raw)
+    raise ValueError("Unsupported or invalid image format; expected PNG, JPEG, GIF (first frame), or WebP")
+
+
+def _validate_direct_image_bytes(raw: bytes) -> tuple[str, int, int]:
+    if not raw or len(raw) > _DIRECT_MAX_IMAGE_BYTES:
+        raise ValueError(f"Image must be 1 byte to {_DIRECT_MAX_IMAGE_BYTES} bytes (got {len(raw)})")
+    mime, width, height = _inspect_image_bytes(raw)
+    if not (_DIRECT_MIN_IMAGE_PX <= width <= _DIRECT_MAX_IMAGE_PX and _DIRECT_MIN_IMAGE_PX <= height <= _DIRECT_MAX_IMAGE_PX):
+        raise ValueError(
+            f"Image dimensions must be {_DIRECT_MIN_IMAGE_PX}..{_DIRECT_MAX_IMAGE_PX} px per side (got {width}x{height})"
+        )
+    return mime, width, height
+
+
+def _decode_strict_base64(raw_b64: str) -> tuple[bytes, str]:
+    stripped = (raw_b64 if isinstance(raw_b64, str) else "").strip()
+    if not isinstance(raw_b64, str) or not stripped:
+        raise ValueError("image_base64 must be a non-empty string")
+    if stripped.lower().startswith("data:"):
+        raise ValueError("image_base64 must be raw standard base64 without a data: URI prefix")
+    compact = "".join(stripped.split())
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("image_base64 is not valid standard base64") from exc
+    return decoded, compact
+
+
+def _validate_text_field(value: str, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    if len(value) > _DIRECT_MAX_QUERY_CHARS:
+        raise ValueError(f"{field_name} must be at most {_DIRECT_MAX_QUERY_CHARS} characters (got {len(value)})")
+    return value
+
+
+def _map_direct_http_error(exc: sdk_http.HTTPStatusError) -> DeepSeekAPIError:
+    status = exc.status
+    excerpt = exc.body_text
+    if status == 400 and "content exists risk" in excerpt.lower():
+        return DeepSeekAPIError(
+            f"DeepSeek Image Search blocked by content moderation (HTTP 400): {excerpt}",
+            status_code=400,
+            error_code="CONTENT_EXISTS_RISK",
+            retryable=False,
+            billable=False,
+            body_excerpt=excerpt,
+        )
+    if status == 400:
+        return DeepSeekAPIError(
+            f"DeepSeek Image Search invalid request (HTTP 400): {excerpt}",
+            status_code=400,
+            error_code="INVALID_REQUEST",
+            retryable=False,
+            billable=False,
+            body_excerpt=excerpt,
+        )
+    if status in (401, 403):
+        return DeepSeekAPIError(
+            f"DeepSeek Image Search auth error (HTTP {status}): {excerpt}",
+            status_code=status,
+            error_code="AUTH_ERROR",
+            retryable=False,
+            billable=False,
+            body_excerpt=excerpt,
+        )
+    if status == 402:
+        return DeepSeekAPIError(
+            f"DeepSeek Image Search insufficient balance (HTTP 402): {excerpt}",
+            status_code=402,
+            error_code="INSUFFICIENT_BALANCE",
+            retryable=False,
+            billable=False,
+            body_excerpt=excerpt,
+        )
+    if status == 429:
+        return DeepSeekAPIError(
+            f"DeepSeek Image Search rate limited (HTTP 429): {excerpt}",
+            status_code=429,
+            error_code="RATE_LIMITED",
+            retryable=True,
+            billable=False,
+            body_excerpt=excerpt,
+        )
+    if status == 503:
+        return DeepSeekAPIError(
+            f"DeepSeek Image Search preprocess busy (HTTP 503): {excerpt}",
+            status_code=503,
+            error_code="IMAGE_PREPROCESS_BUSY",
+            retryable=True,
+            billable=False,
+            body_excerpt=excerpt,
+        )
+    if status == 504:
+        return DeepSeekAPIError(
+            f"DeepSeek Image Search upstream timeout (HTTP 504): {excerpt}",
+            status_code=504,
+            error_code="UPSTREAM_TIMEOUT",
+            retryable=False,
+            billable=False,
+            body_excerpt=excerpt,
+        )
+    return DeepSeekAPIError(
+        f"DeepSeek Image Search HTTP {status}: {excerpt}",
+        status_code=status,
+        error_code="INVALID_REQUEST" if 400 <= status < 500 else "UPSTREAM_ERROR",
+        retryable=False,
+        billable=False,
+        body_excerpt=excerpt,
+    )
+
+
+def resolve_image_engine(
+    *,
+    engine: str | None = None,
+    prompt: str | None = None,
+    thinking: bool = False,
+    query: str | None = None,
+    image_url: str | None = None,
+    image_base64: str | None = None,
+    region: Any = None,
+) -> Literal["direct", "agent"]:
+    """Resolve and validate direct vs legacy agent engine routing for CLI and MCP."""
+    if engine is None:
+        chosen = "agent" if (prompt is not None or thinking) else "direct"
+    elif engine in ("direct", "agent"):
+        chosen = engine
+    else:
+        raise ValueError(f"Unsupported engine {engine!r}; expected 'direct' or 'agent'")
+
+    if chosen == "direct" and (prompt is not None or thinking):
+        raise ValueError("--prompt / --thinking are only supported with engine='agent'")
+    if chosen == "agent":
+        if image_url is not None or image_base64 is not None or region is not None:
+            raise ValueError("image_url, image_base64, and region are only supported with engine='direct'")
+        if query is not None:
+            raise ValueError("query is only supported with engine='direct'")
+    return chosen
+
+
+def search_images(
+    *,
+    query: str | None = None,
+    image_path: str | None = None,
+    image_url: str | None = None,
+    image_base64: str | None = None,
+    region: ImageRegion | dict[str, float] | None = None,
+    search_type: Literal["text_to_image", "image_to_image"] | None = None,
+    count: int = 10,
+    ori_question: str | None = None,
+    localization: str | None = None,
+    need_content: bool = False,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+) -> DirectImageSearchResponse:
+    """Direct image search via POST /v1/tools/search (text_to_image / image_to_image)."""
+    if type(count) is bool or type(count) is not int:
+        raise ValueError("count must be an integer between 1 and 50")
+    if not (_DIRECT_MIN_COUNT <= count <= _DIRECT_MAX_COUNT):
+        raise ValueError(f"count must be between {_DIRECT_MIN_COUNT} and {_DIRECT_MAX_COUNT} (got {count})")
+
+    has_path = image_path is not None
+    has_url = image_url is not None
+    has_b64 = image_base64 is not None
+    source_count = int(has_path) + int(has_url) + int(has_b64)
+    has_any_image = source_count > 0
+    has_region = region is not None
+
+    if search_type is not None and search_type not in ("text_to_image", "image_to_image"):
+        raise ValueError(f"Unsupported search_type {search_type!r}; expected 'text_to_image' or 'image_to_image'")
+
+    resolved_type: Literal["text_to_image", "image_to_image"]
+    if search_type is not None:
+        resolved_type = search_type
+    elif has_any_image:
+        resolved_type = "image_to_image"
+    elif query is not None and not has_region:
+        resolved_type = "text_to_image"
+    elif has_region:
+        raise ValueError("region requires one image source (image_path, image_url, or image_base64)")
+    else:
+        raise ValueError("Provide query for text_to_image or one image source for image_to_image")
+
+    parsed_region: ImageRegion | None = None
+    if region is not None:
+        parsed_region = region if isinstance(region, ImageRegion) else ImageRegion.model_validate(region)
+
+    validated_query: str | None = None
+    validated_ori_question: str | None = None
+    if ori_question is not None:
+        validated_ori_question = _validate_text_field(ori_question, "ori_question")
+
+    image_payload: dict[str, Any] | None = None
+    image_source_label: str | None = None
+
+    if resolved_type == "text_to_image":
+        if has_any_image or has_region:
+            raise ValueError("text_to_image does not accept image_path, image_url, image_base64, or region")
+        if query is None:
+            raise ValueError("text_to_image requires a non-empty query")
+        validated_query = _validate_text_field(query, "query")
+    else:
+        if source_count != 1:
+            raise ValueError("image_to_image requires exactly one of image_path, image_url, or image_base64")
+        if query is not None and query != "":
+            validated_query = _validate_text_field(query, "query")
+        if has_url:
+            clean_url = _validate_direct_image_url(str(image_url))
+            image_payload = {"url": clean_url}
+            image_source_label = clean_url
+        elif has_b64:
+            raw_bytes, clean_b64 = _decode_strict_base64(str(image_base64))
+            _validate_direct_image_bytes(raw_bytes)
+            image_payload = {"base64": clean_b64}
+            image_source_label = f"base64:{len(raw_bytes)}B"
+        else:
+            path = Path(str(image_path)).expanduser().resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f"Image file not found: {path}")
+            file_size = path.stat().st_size
+            if not (1 <= file_size <= _DIRECT_MAX_IMAGE_BYTES):
+                raise ValueError(
+                    f"Image must be 1 byte to {_DIRECT_MAX_IMAGE_BYTES} bytes (got {file_size})"
+                )
+            raw_bytes = path.read_bytes()
+            _validate_direct_image_bytes(raw_bytes)
+            clean_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            image_payload = {"base64": clean_b64}
+            image_source_label = str(path)
+        if parsed_region is not None:
+            image_payload["region"] = parsed_region.model_dump()
+
+    payload: dict[str, Any] = {
+        "type": resolved_type,
+        "count": count,
+        "need_content": bool(need_content),
+    }
+    if validated_query is not None:
+        payload["query"] = validated_query
+    if validated_ori_question is not None:
+        payload["ori_question"] = validated_ori_question
+    if localization is not None:
+        payload["localization"] = str(localization)
+    if image_payload is not None:
+        payload["image"] = image_payload
+
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(body_bytes) > _DIRECT_MAX_BODY_BYTES:
+        raise ValueError(
+            f"Serialized request body exceeds {_DIRECT_MAX_BODY_BYTES} bytes (got {len(body_bytes)})"
+        )
+
+    cfg = get_settings().get("providers.deepseek") or {}
+    key = (api_key or deepseek_api_key() or "").strip()
+    if not key:
+        raise DeepSeekAPIError(
+            "DeepSeek API key not configured",
+            status_code=None,
+            error_code="AUTH_ERROR",
+            retryable=False,
+            billable=False,
+        )
+
+    endpoint_base = str(base_url or cfg.get("base_url") or "https://api.deepseek.com").rstrip("/")
+    req_timeout = float(
+        timeout if timeout is not None else cfg.get("image_search_timeout_s", _DEFAULT_DIRECT_IMAGE_TIMEOUT_S)
+    )
+    base_policy = sdk_http.RetryPolicy.from_settings().with_max_retries(max_retries)
+    policy = sdk_http.RetryPolicy(
+        max_retries=base_policy.max_retries,
+        retry_statuses=_DIRECT_RETRY_STATUSES,
+        retry_wait_s=base_policy.retry_wait_s,
+        max_retry_wait_s=base_policy.max_retry_wait_s,
+    )
+    start = time.perf_counter()
+
+    try:
+        resp = sdk_http.request(
+            f"{endpoint_base}/v1/tools/search",
+            method="POST",
+            data=body_bytes,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+            timeout=req_timeout,
+            policy=policy,
+        )
+        data = resp.json()
+    except sdk_http.HTTPStatusError as exc:
+        raise _map_direct_http_error(exc) from exc
+    except sdk_http.TransportError as exc:
+        raise DeepSeekAPIError(
+            f"DeepSeek Image Search network error: {exc}",
+            status_code=None,
+            error_code="NETWORK_ERROR",
+            retryable=False,
+            billable=False,
+        ) from exc
+    except ValueError as exc:
+        raise DeepSeekAPIError(
+            f"DeepSeek Image Search returned non-JSON body: {exc}",
+            status_code=None,
+            error_code="INVALID_RESPONSE",
+            retryable=False,
+            billable=False,
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise DeepSeekAPIError(
+            "DeepSeek Image Search returned non-object JSON response",
+            status_code=resp.status,
+            error_code="INVALID_RESPONSE",
+            retryable=False,
+            billable=False,
+        )
+
+    raw_results = data.get("results") or []
+    if not isinstance(raw_results, list):
+        raise DeepSeekAPIError(
+            "DeepSeek Image Search returned invalid results field",
+            status_code=resp.status,
+            error_code="INVALID_RESPONSE",
+            retryable=False,
+            billable=False,
+        )
+
+    items: list[ImageSearchResultItem] = []
+    for entry in raw_results:
+        if not isinstance(entry, dict):
+            continue
+        raw_img = entry.get("image") if isinstance(entry.get("image"), dict) else {}
+        asset = ImageAsset(
+            origin_url=raw_img.get("originurl"),
+            proxy_url=raw_img.get("url"),
+            thumbnail_url=raw_img.get("thumbnail_url"),
+            alt=raw_img.get("image_alt"),
+            proxy_ttl_days=7,
+        )
+        score = entry.get("rerank_score")
+        authority = entry.get("authority")
+        items.append(ImageSearchResultItem(
+            title=str(entry.get("title") or ""),
+            url=str(entry.get("url") or ""),
+            snippet=str(entry.get("snippet") or ""),
+            summary=str(entry.get("summary") or ""),
+            image=asset,
+            rerank_score=float(score) if score is not None else None,
+            authority=int(authority) if authority is not None else None,
+            site_name=str(entry["site_name"]) if entry.get("site_name") is not None else None,
+            site_icon=str(entry["site_icon"]) if entry.get("site_icon") is not None else None,
+            published_date=str(entry["date"]) if entry.get("date") is not None else None,
+            content_blocks=parse_image_content_blocks(entry.get("content")),
+            raw=entry,
+        ))
+
+    return DirectImageSearchResponse(
+        search_type=resolved_type,
+        engine="direct",
+        query=validated_query,
+        image_source=image_source_label,
+        region=parsed_region,
+        results=items,
+        total_results=len(items),
+        billable=(resp.status == 200 and len(items) > 0),
+        proxy_url_ttl_days=7,
+        proxy_url_notice=DEFAULT_PROXY_URL_NOTICE,
+        provider="deepseek",
+        execution_time_ms=round((time.perf_counter() - start) * 1000, 1),
+        success=True,
+    )
+
+
+def fetch_image_proxy(url: str, *, timeout: float | None = None) -> tuple[bytes, str]:
+    """Fetch a temporary proxy image URL without sending any auth headers."""
+    target = _validate_direct_image_url(url)
+    cfg = get_settings().get("providers.deepseek") or {}
+    req_timeout = float(
+        timeout if timeout is not None else cfg.get("image_search_timeout_s", _DEFAULT_DIRECT_IMAGE_TIMEOUT_S)
+    )
+    policy = sdk_http.RetryPolicy(max_retries=0, retry_statuses=())
+    try:
+        resp = sdk_http.request(
+            target,
+            method="GET",
+            headers=None,
+            timeout=req_timeout,
+            policy=policy,
+        )
+    except sdk_http.HTTPStatusError as exc:
+        if exc.status == 410:
+            raise DeepSeekAPIError(
+                "Proxy image URL has expired after 7 days (HTTP 410). Re-run search or use image.origin_url.",
+                status_code=410,
+                error_code="PROXY_IMAGE_EXPIRED",
+                retryable=False,
+                billable=False,
+                body_excerpt=exc.body_text,
+            ) from exc
+        if exc.status == 404:
+            raise DeepSeekAPIError(
+                "Proxy image URL is invalid or tampered (HTTP 404).",
+                status_code=404,
+                error_code="PROXY_IMAGE_INVALID",
+                retryable=False,
+                billable=False,
+                body_excerpt=exc.body_text,
+            ) from exc
+        raise DeepSeekAPIError(
+            f"Proxy image fetch failed (HTTP {exc.status}): {exc.body_text}",
+            status_code=exc.status,
+            error_code="INVALID_REQUEST" if 400 <= exc.status < 500 else "UPSTREAM_ERROR",
+            retryable=False,
+            billable=False,
+            body_excerpt=exc.body_text,
+        ) from exc
+    except sdk_http.TransportError as exc:
+        raise DeepSeekAPIError(
+            f"Proxy image fetch network error: {exc}",
+            status_code=None,
+            error_code="NETWORK_ERROR",
+            retryable=False,
+            billable=False,
+        ) from exc
+
+    content_type = "application/octet-stream"
+    for k, v in resp.headers.items():
+        if k.lower() == "content-type" and v:
+            content_type = v.split(";", 1)[0].strip()
+            break
+    return resp.body, content_type
 
 
 def _validate_public_http_url(url: str) -> str:

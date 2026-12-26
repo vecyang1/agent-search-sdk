@@ -67,6 +67,7 @@ DEFAULTS: Dict[str, Any] = {
             "timeout_s": 15.0,
             "fetch_timeout_s": 30.0,
             "image_timeout_s": 60.0,
+            "image_search_timeout_s": 20.0,
             "model": "deepseek-flash",
         },
     },
