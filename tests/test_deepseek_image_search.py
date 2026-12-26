@@ -59,12 +59,23 @@ def _make_png(width: int, height: int, *, extra_bytes: int = 0) -> bytes:
     return b"".join(parts)
 
 
+def _jpeg_segment(marker: int, body: bytes) -> bytes:
+    return bytes([0xFF, marker]) + struct.pack(">H", len(body) + 2) + body
+
+
+def _make_jpeg_sof(width: int, height: int, *, sof_marker: int = 0xC0) -> bytes:
+    sof_body = struct.pack(">BHHB", 8, height, width, 3) + b"\x01\x11\x00\x02\x11\x01\x03\x11\x01"
+    return _jpeg_segment(sof_marker, sof_body)
+
+
+def _make_jpeg_sos(scan_data: bytes = b"\x00\x11\x22") -> bytes:
+    sos_body = b"\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00"
+    return _jpeg_segment(0xDA, sos_body) + scan_data
+
+
 def _make_jpeg(width: int, height: int, *, sof_marker: int = 0xC0) -> bytes:
     app0_body = b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
-    app0 = b"\xff\xe0" + struct.pack(">H", len(app0_body) + 2) + app0_body
-    sof_body = struct.pack(">BHHB", 8, height, width, 3) + b"\x01\x11\x00\x02\x11\x01\x03\x11\x01"
-    sof = bytes([0xFF, sof_marker]) + struct.pack(">H", len(sof_body) + 2) + sof_body
-    return b"\xff\xd8" + app0 + sof + b"\xff\xd9"
+    return b"\xff\xd8" + _jpeg_segment(0xE0, app0_body) + _make_jpeg_sof(width, height, sof_marker=sof_marker) + _make_jpeg_sos() + b"\xff\xd9"
 
 
 def _make_gif(width: int, height: int, *, header: bytes = b"GIF89a") -> bytes:
@@ -841,6 +852,68 @@ class TestDeepSeekImageSearch(unittest.TestCase):
             redirect_srv.server_close()
             target_srv.shutdown()
             target_srv.server_close()
+
+    @patch("urllib.request.urlopen")
+    def test_b04_jpeg_state_machine_rejections_and_valid_matrix(self, mock_urlopen):
+        from search_sdk.deepseek_tools import _inspect_jpeg
+
+        exif_seg = _jpeg_segment(0xE1, b"Exif\x00\x00" + b"\xff\xd8" + _make_jpeg_sof(4, 4) + _make_jpeg_sos() + b"\xff\xd9")
+        com_seg = _jpeg_segment(0xFE, b"camera comment")
+        dht_seg = _jpeg_segment(0xC4, b"\x00" + b"\x00" * 16)
+        sof_16 = _make_jpeg_sof(16, 16)
+        sos_ok = _make_jpeg_sos(b"\x12\x34")
+
+        malformed = [
+            ("sof_truncated", b"\xff\xd8\xff\xc0" + struct.pack(">H", 7) + b"\x08\x00\x10\x00\x10"),
+            ("missing_sos_and_eoi", b"\xff\xd8" + exif_seg + com_seg + sof_16),
+            ("missing_sos_with_eoi", b"\xff\xd8" + sof_16 + b"\xff\xd9"),
+            ("sos_missing_eoi", b"\xff\xd8" + sof_16 + sos_ok),
+            ("sos_trailing_truncated_marker", b"\xff\xd8" + sof_16 + sos_ok + b"\xff\xe1\x00\x20short"),
+            ("sos_trailing_seg_len_lt_2", b"\xff\xd8" + sof_16 + sos_ok + b"\xff\xe1\x00\x01\xff\xd9"),
+            ("sos_before_sof", b"\xff\xd8" + sos_ok + sof_16 + b"\xff\xd9"),
+            ("sos_header_len_lt_6", b"\xff\xd8" + sof_16 + b"\xff\xda\x00\x04\x01\x00\xff\xd9"),
+            ("sof_after_sos", b"\xff\xd8" + sof_16 + sos_ok + sof_16 + b"\xff\xd9"),
+            ("nested_soi", b"\xff\xd8\xff\xd8" + sof_16 + sos_ok + b"\xff\xd9"),
+            ("stray_ff00_before_sos", b"\xff\xd8\xff\x00" + sof_16 + sos_ok + b"\xff\xd9"),
+            ("eof_after_ff_in_scan", b"\xff\xd8" + sof_16 + _make_jpeg_sos(b"\x11\xff")),
+        ]
+        for name, data in malformed:
+            with self.subTest(invalid_jpeg=name), self.assertRaises(ValueError):
+                search_images(image_base64=base64.b64encode(data).decode("ascii"), api_key="dummy-key-value")
+        self.assertEqual(mock_urlopen.call_count, 0)
+
+        mock_urlopen.return_value = _mock_http_response({"results": []})
+        valid_cases = [
+            ("sof0", _make_jpeg(16, 24, sof_marker=0xC0), 16, 24),
+            ("sof1", _make_jpeg(32, 18, sof_marker=0xC1), 32, 18),
+            ("sof2", _make_jpeg(64, 48, sof_marker=0xC2), 64, 48),
+            ("exif_embedded_thumb_and_com", b"\xff\xd8" + exif_seg + com_seg + _make_jpeg_sof(40, 30) + sos_ok + b"\xff\xd9", 40, 30),
+            (
+                "fill_ff_bytes_between_markers",
+                b"\xff\xd8\xff\xff" + _jpeg_segment(0xE0, b"JFIF\x00") + b"\xff\xff" + _make_jpeg_sof(20, 22) + b"\xff\xff" + sos_ok + b"\xff\xff\xd9",
+                20,
+                22,
+            ),
+            (
+                "entropy_byte_stuffing_and_rst0",
+                b"\xff\xd8" + _make_jpeg_sof(24, 28) + _make_jpeg_sos(b"\x01\xff\x00\x02\xff\xd0\x03\xff\xff\xd0\x04") + b"\xff\xd9",
+                24,
+                28,
+            ),
+            (
+                "progressive_multiscan_sof2",
+                b"\xff\xd8" + _make_jpeg_sof(80, 60, sof_marker=0xC2) + dht_seg
+                + _make_jpeg_sos(b"\x10\xff\x00\xff\xd0\x20") + dht_seg
+                + _make_jpeg_sos(b"\x30\x40") + b"\xff\xd9",
+                80,
+                60,
+            ),
+        ]
+        for name, data, exp_w, exp_h in valid_cases:
+            with self.subTest(valid_jpeg=name):
+                self.assertEqual(_inspect_jpeg(data), ("image/jpeg", exp_w, exp_h))
+                res = search_images(image_base64=base64.b64encode(data).decode("ascii"), api_key="dummy-key-value")
+                self.assertEqual(res.search_type, "image_to_image")
 
 
 if __name__ == "__main__":

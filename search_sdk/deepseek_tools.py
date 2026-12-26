@@ -310,38 +310,72 @@ def _inspect_gif(raw: bytes) -> tuple[str, int, int]:
 
 
 def _inspect_jpeg(raw: bytes) -> tuple[str, int, int]:
-    idx = 2
     total = len(raw)
+    if total < 4 or not raw.startswith(b"\xff\xd8"):
+        raise ValueError("Invalid JPEG header: missing SOI marker")
+    pos = 2
     dims: tuple[int, int] | None = None
-    while idx < total:
-        if raw[idx] != 0xFF:
+    saw_sos = False
+    saw_eoi = False
+
+    while pos < total:
+        if raw[pos] != 0xFF:
             raise ValueError("Invalid JPEG structure: expected marker prefix")
-        while idx < total and raw[idx] == 0xFF:
-            idx += 1
-        if idx >= total:
-            break
-        marker = raw[idx]
-        idx += 1
-        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-            continue
+        while pos < total and raw[pos] == 0xFF:
+            pos += 1
+        if pos >= total:
+            raise ValueError("Invalid JPEG structure: truncated marker")
+        marker = raw[pos]
+        pos += 1
+        if marker in (0x00, 0xD8):
+            raise ValueError(f"Invalid JPEG structure: unexpected marker 0xFF{marker:02X}")
         if marker == 0xD9:
+            saw_eoi = True
             break
-        if idx + 2 > total:
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            continue
+        if pos + 2 > total:
             raise ValueError("Invalid JPEG structure: truncated segment length")
-        seg_len = struct.unpack(">H", raw[idx:idx + 2])[0]
-        if seg_len < 2 or idx + seg_len > total:
+        seg_len = struct.unpack(">H", raw[pos:pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > total:
             raise ValueError("Invalid JPEG structure: invalid segment length")
-        if marker == 0xDA:
-            break
         if marker in _JPEG_SOF_MARKERS:
+            if saw_sos:
+                raise ValueError("Invalid JPEG structure: SOF marker after SOS")
             if seg_len < 8:
                 raise ValueError("Invalid JPEG structure: truncated SOF segment")
             if dims is None:
-                height, width = struct.unpack(">HH", raw[idx + 3:idx + 7])
+                height, width = struct.unpack(">HH", raw[pos + 3:pos + 7])
                 dims = (width, height)
-        idx += seg_len
-    if dims is None:
-        raise ValueError("Invalid JPEG header: missing SOF frame dimensions")
+            pos += seg_len
+        elif marker == 0xDA:
+            if dims is None:
+                raise ValueError("Invalid JPEG structure: SOS marker before SOF")
+            if seg_len < 6:
+                raise ValueError("Invalid JPEG structure: truncated SOS segment")
+            pos += seg_len
+            saw_sos = True
+            while True:
+                ff_pos = raw.find(b"\xff", pos)
+                if ff_pos == -1 or ff_pos + 1 >= total:
+                    raise ValueError("Invalid JPEG structure: unterminated entropy scan data")
+                j = ff_pos
+                while j < total and raw[j] == 0xFF:
+                    j += 1
+                if j >= total:
+                    raise ValueError("Invalid JPEG structure: truncated marker in entropy scan")
+                ff_start = j - 1
+                next_byte = raw[j]
+                if next_byte == 0x00 or 0xD0 <= next_byte <= 0xD7:
+                    pos = j + 1
+                    continue
+                pos = ff_start
+                break
+        else:
+            pos += seg_len
+
+    if dims is None or not saw_sos or not saw_eoi:
+        raise ValueError("Invalid JPEG structure: missing required SOF, SOS, or EOI marker")
     return "image/jpeg", dims[0], dims[1]
 
 
